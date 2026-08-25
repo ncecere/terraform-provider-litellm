@@ -26,6 +26,91 @@ func protocolPrivateHasKey(t *testing.T, private []byte, key string) bool {
 	return exists
 }
 
+func TestModelImportPartialResponsesRetainStateUntilCompleteAdoption(t *testing.T) {
+	ctx := context.Background()
+	responses := []struct {
+		name string
+		body string
+	}{
+		{"empty data", `{"data":[]}`},
+		{"multiple models", `{"data":[{"model_name":"imported","litellm_params":{"custom_llm_provider":"anthropic"},"model_info":{"id":"model-import","base_model":"claude"}},{"model_name":"other","litellm_params":{"custom_llm_provider":"anthropic"},"model_info":{"id":"other","base_model":"claude"}}]}`},
+		{"invalid model object", `{"data":["model-import"]}`},
+		{"empty identity", `{"data":[{"model_name":"imported","litellm_params":{"custom_llm_provider":"anthropic"},"model_info":{"id":"","base_model":"claude"}}]}`},
+		{"wrong identity", `{"data":[{"model_name":"imported","litellm_params":{"custom_llm_provider":"anthropic"},"model_info":{"id":"other","base_model":"claude"}}]}`},
+		{"empty model name", `{"data":[{"model_name":"","litellm_params":{"custom_llm_provider":"anthropic"},"model_info":{"id":"model-import","base_model":"claude"}}]}`},
+		{"missing params object", `{"data":[{"model_name":"imported","model_info":{"id":"model-import","base_model":"claude"}}]}`},
+		{"empty provider", `{"data":[{"model_name":"imported","litellm_params":{"custom_llm_provider":""},"model_info":{"id":"model-import","base_model":"claude"}}]}`},
+		{"empty base model", `{"data":[{"model_name":"imported","litellm_params":{"custom_llm_provider":"anthropic"},"model_info":{"id":"model-import","base_model":""}}]}`},
+	}
+	complete := `{"data":[{"model_name":"imported","litellm_params":{"custom_llm_provider":"anthropic","model":"anthropic/claude"},"model_info":{"id":"model-import","base_model":"claude"}}]}`
+	var reads atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		index := int(reads.Add(1)) - 1
+		if index < len(responses) {
+			_, _ = writer.Write([]byte(responses[index].body))
+			return
+		}
+		_, _ = writer.Write([]byte(complete))
+	}))
+	defer server.Close()
+
+	protocolServer := providerserver.NewProtocol6(New("test")())()
+	schemas, err := protocolServer.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(schemas.Diagnostics) {
+		t.Fatalf("schema: %v, %v", err, schemas.Diagnostics)
+	}
+	providerValue, err := tftypes.ValueFromJSON(
+		[]byte(`{"api_base":"`+server.URL+`","api_key":"test-key","insecure_skip_verify":null,"litellm_changed_by":null}`),
+		schemas.Provider.ValueType(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := protocolServer.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: accessGroupProtocolDynamicValue(t, schemas.Provider, providerValue)})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(configured.Diagnostics) {
+		t.Fatalf("configure: %v, %v", err, configured.Diagnostics)
+	}
+	imported, err := protocolServer.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "litellm_model", ID: "model-import"})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(imported.Diagnostics) || len(imported.ImportedResources) != 1 {
+		t.Fatalf("import: %v, %v", err, imported.Diagnostics)
+	}
+
+	modelSchema := schemas.ResourceSchemas["litellm_model"]
+	currentState := imported.ImportedResources[0].State
+	private := imported.ImportedResources[0].Private
+	for _, partial := range responses {
+		response, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "litellm_model", CurrentState: currentState, Private: private})
+		if err != nil || !accessGroupProtocolDiagnosticsHaveError(response.Diagnostics) {
+			t.Fatalf("%s response was accepted: %v, %v", partial.name, err, response.Diagnostics)
+		}
+		if !protocolPrivateHasKey(t, response.Private, modelImportedPrivateKey) {
+			t.Fatalf("%s response cleared the import marker", partial.name)
+		}
+		before, _ := currentState.Unmarshal(modelSchema.ValueType())
+		after, _ := response.NewState.Unmarshal(modelSchema.ValueType())
+		if !before.Equal(after) {
+			t.Fatalf("%s response changed prior state", partial.name)
+		}
+		currentState, private = response.NewState, response.Private
+	}
+
+	adopted, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "litellm_model", CurrentState: currentState, Private: private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(adopted.Diagnostics) {
+		t.Fatalf("complete read: %v, %v", err, adopted.Diagnostics)
+	}
+	if protocolPrivateHasKey(t, adopted.Private, modelImportedPrivateKey) {
+		t.Fatalf("complete read retained marker: %x", adopted.Private)
+	}
+	attributes := protocolAttributeMap(t, modelSchema, adopted.NewState)
+	for field, want := range map[string]string{"id": "model-import", "model_name": "imported", "custom_llm_provider": "anthropic", "base_model": "claude"} {
+		var got string
+		if err := attributes[field].As(&got); err != nil || got != want {
+			t.Fatalf("adopted %s = %q, want %q (error %v)", field, got, want, err)
+		}
+	}
+}
+
 func TestImportMarkerSurvivesEmptyNullAndWrongIdentityBeforeValidRead(t *testing.T) {
 	ctx := context.Background()
 	var reads atomic.Int64

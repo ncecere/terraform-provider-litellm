@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -34,6 +35,30 @@ func organizationProtocolDynamic(t *testing.T, schema *tfprotov6.Schema, raw str
 		t.Fatal(err)
 	}
 	return accessGroupProtocolDynamicValue(t, schema, value)
+}
+
+func organizationProtocolOwnedKeys(t *testing.T, private []byte, key string) []string {
+	t.Helper()
+	values := map[string]json.RawMessage{}
+	if len(private) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(private, &values); err != nil {
+		t.Fatalf("decode protocol private state: %v", err)
+	}
+	raw, exists := values[key]
+	if !exists {
+		return nil
+	}
+	var encoded []byte
+	if err := json.Unmarshal(raw, &encoded); err != nil {
+		t.Fatalf("decode protocol private ownership bytes: %v", err)
+	}
+	var keys []string
+	if err := decodeJSONUseNumber(encoded, &keys); err != nil {
+		t.Fatalf("decode protocol private ownership keys: %v", err)
+	}
+	return keys
 }
 
 func TestOrganizationNumericMapRemovalFrameworkPlans(t *testing.T) {
@@ -95,6 +120,150 @@ func TestOrganizationNumericMapRemovalFrameworkPlans(t *testing.T) {
 		if values["a"] != 1 || values["b"] != 2 {
 			t.Fatalf("false clear: %#v", values)
 		}
+	}
+}
+
+func TestOrganizationNumericMapRemovalRefreshRetiresOwnedKeys(t *testing.T) {
+	ctx := context.Background()
+	var remoteStage atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if request.URL.Path != "/organization/info" {
+			http.NotFound(writer, request)
+			return
+		}
+		if request.URL.Query().Get("organization_id") == "org-import" {
+			_, _ = writer.Write([]byte(`{"organization_info":{"organization_id":"org-import","organization_alias":"imported","metadata":{"model_rpm_limit":{"imported":7},"model_tpm_limit":{}}}}`))
+			return
+		}
+		if remoteStage.Load() == 0 {
+			_, _ = writer.Write([]byte(`{"organization_info":{"organization_id":"org-1","organization_alias":"acme","metadata":{"model_rpm_limit":{"b":2},"model_tpm_limit":{"a":10,"b":20}}}}`))
+			return
+		}
+		_, _ = writer.Write([]byte(`{"organization_info":{"organization_id":"org-1","organization_alias":"acme","metadata":{"model_rpm_limit":{"external":9},"model_tpm_limit":{"a":10,"b":20}}}}`))
+	}))
+	defer server.Close()
+
+	protocolServer := providerserver.NewProtocol6(New("test")())()
+	schemas, err := protocolServer.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(schemas.Diagnostics) {
+		t.Fatalf("schemas: %v %v", err, schemas.Diagnostics)
+	}
+	providerValue, err := tftypes.ValueFromJSON(
+		[]byte(`{"api_base":"`+server.URL+`","api_key":"test-key","insecure_skip_verify":null,"litellm_changed_by":null}`),
+		schemas.Provider.ValueType(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuredProvider, err := protocolServer.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: accessGroupProtocolDynamicValue(t, schemas.Provider, providerValue)})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(configuredProvider.Diagnostics) {
+		t.Fatalf("configure: %v, %v", err, configuredProvider.Diagnostics)
+	}
+
+	schema := schemas.ResourceSchemas["litellm_organization"]
+	fullRPM, fullTPM := `{"a":1,"b":2}`, `{"a":10,"b":20}`
+	state := organizationProtocolDynamic(t, schema, organizationProtocolJSON("org-1", fullRPM, fullTPM, false))
+	seedConfig := organizationProtocolDynamic(t, schema, organizationProtocolJSON("org-1", fullRPM, fullTPM, true))
+	seed, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "litellm_organization", Config: seedConfig, PriorState: state, ProposedNewState: state})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(seed.Diagnostics) {
+		t.Fatalf("seed: %v %v", err, seed.Diagnostics)
+	}
+	if got := strings.Join(organizationProtocolOwnedKeys(t, seed.PlannedPrivate, organizationModelRPMOwnedPrivateKey), ","); got != "a,b" {
+		t.Fatalf("seed ownership = %q", got)
+	}
+
+	// With refresh disabled, stale state still proves that a exists and removal
+	// remains blocked without changing private ownership.
+	keepBConfig := organizationProtocolDynamic(t, schema, organizationProtocolJSON("org-1", `{"b":2}`, fullTPM, true))
+	keepBProposed := organizationProtocolDynamic(t, schema, organizationProtocolJSON("org-1", `{"b":2}`, fullTPM, false))
+	stale, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "litellm_organization", Config: keepBConfig, PriorState: state, ProposedNewState: keepBProposed, PriorPrivate: seed.PlannedPrivate})
+	if err != nil || !accessGroupProtocolDiagnosticsHaveError(stale.Diagnostics) {
+		t.Fatalf("stale removal was not blocked: %v %v", err, stale.Diagnostics)
+	}
+	if !bytes.Equal(stale.PlannedPrivate, seed.PlannedPrivate) {
+		t.Fatal("stale blocked plan changed ownership")
+	}
+
+	// A normal read confirms that external migration removed a. Planning the
+	// remaining configured b key then retires only a from the marker.
+	refreshed, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "litellm_organization", CurrentState: state, Private: seed.PlannedPrivate})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(refreshed.Diagnostics) {
+		t.Fatalf("refresh after migration: %v %v", err, refreshed.Diagnostics)
+	}
+	if got := protocolInt64Map(t, protocolAttributeMap(t, schema, refreshed.NewState)["model_rpm_limit"]); len(got) != 1 || got["b"] != 2 {
+		t.Fatalf("refreshed RPM state = %#v", got)
+	}
+	retiredA, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "litellm_organization", Config: keepBConfig, PriorState: refreshed.NewState, ProposedNewState: keepBProposed, PriorPrivate: refreshed.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(retiredA.Diagnostics) || len(retiredA.RequiresReplace) != 0 {
+		t.Fatalf("refreshed retirement plan: %v %v replace=%v", err, retiredA.Diagnostics, retiredA.RequiresReplace)
+	}
+	if got := strings.Join(organizationProtocolOwnedKeys(t, retiredA.PlannedPrivate, organizationModelRPMOwnedPrivateKey), ","); got != "b" {
+		t.Fatalf("partial ownership retirement = %q", got)
+	}
+
+	// A second migration removes b while leaving an unowned remote key. Refresh
+	// confirms absence, omitted configuration is a no-op, and ownership clears.
+	remoteStage.Store(1)
+	refreshedAgain, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "litellm_organization", CurrentState: refreshed.NewState, Private: retiredA.PlannedPrivate})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(refreshedAgain.Diagnostics) {
+		t.Fatalf("second refresh after migration: %v %v", err, refreshedAgain.Diagnostics)
+	}
+	omittedConfig := organizationProtocolDynamic(t, schema, organizationProtocolJSON("org-1", `null`, fullTPM, true))
+	remoteRPM := `{"external":9}`
+	omittedProposed := organizationProtocolDynamic(t, schema, organizationProtocolJSON("org-1", remoteRPM, fullTPM, false))
+	retiredAll, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "litellm_organization", Config: omittedConfig, PriorState: refreshedAgain.NewState, ProposedNewState: omittedProposed, PriorPrivate: refreshedAgain.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(retiredAll.Diagnostics) || len(retiredAll.RequiresReplace) != 0 {
+		t.Fatalf("omitted refreshed plan: %v %v replace=%v", err, retiredAll.Diagnostics, retiredAll.RequiresReplace)
+	}
+	if protocolPrivateHasKey(t, retiredAll.PlannedPrivate, organizationModelRPMOwnedPrivateKey) {
+		t.Fatalf("fully retired ownership marker remains: %x", retiredAll.PlannedPrivate)
+	}
+	if got := protocolInt64Map(t, protocolAttributeMap(t, schema, retiredAll.PlannedState)["model_rpm_limit"]); len(got) != 1 || got["external"] != 9 {
+		t.Fatalf("omitted plan was not a remote-map no-op: %#v", got)
+	}
+	refreshedValue, _ := refreshedAgain.NewState.Unmarshal(schema.ValueType())
+	plannedValue, _ := retiredAll.PlannedState.Unmarshal(schema.ValueType())
+	if !refreshedValue.Equal(plannedValue) {
+		t.Fatal("refreshed ownership retirement planned a resource change")
+	}
+
+	// Unknown state cannot prove absence and therefore must retain every owned
+	// key without raising a false removal error.
+	stateValue, _ := state.Unmarshal(schema.ValueType())
+	stateAttributes := map[string]tftypes.Value{}
+	if err := stateValue.As(&stateAttributes); err != nil {
+		t.Fatal(err)
+	}
+	stateAttributes["model_rpm_limit"] = tftypes.NewValue(stateAttributes["model_rpm_limit"].Type(), tftypes.UnknownValue)
+	unknownState := accessGroupProtocolDynamicValue(t, schema, tftypes.NewValue(schema.ValueType(), stateAttributes))
+	unknownPlan, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "litellm_organization", Config: omittedConfig, PriorState: unknownState, ProposedNewState: unknownState, PriorPrivate: seed.PlannedPrivate})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(unknownPlan.Diagnostics) {
+		t.Fatalf("unknown state plan: %v %v", err, unknownPlan.Diagnostics)
+	}
+	if got := strings.Join(organizationProtocolOwnedKeys(t, unknownPlan.PlannedPrivate, organizationModelRPMOwnedPrivateKey), ","); got != "a,b" {
+		t.Fatalf("unknown state retired ownership = %q", got)
+	}
+
+	// Import and its authoritative read adopt remote maps without establishing
+	// private removal ownership; omitting the imported map remains safe.
+	imported, err := protocolServer.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "litellm_organization", ID: "org-import"})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(imported.Diagnostics) || len(imported.ImportedResources) != 1 {
+		t.Fatalf("import: %v %v", err, imported.Diagnostics)
+	}
+	importedResource := imported.ImportedResources[0]
+	if protocolPrivateHasKey(t, importedResource.Private, organizationModelRPMOwnedPrivateKey) {
+		t.Fatal("import established map removal ownership")
+	}
+	importedRead, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: "litellm_organization", CurrentState: importedResource.State, Private: importedResource.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(importedRead.Diagnostics) {
+		t.Fatalf("import read: %v %v", err, importedRead.Diagnostics)
+	}
+	importConfigRaw := strings.Replace(organizationProtocolJSON("org-import", `null`, `null`, true), `"organization_alias":"acme"`, `"organization_alias":"imported"`, 1)
+	importConfig := organizationProtocolDynamic(t, schema, importConfigRaw)
+	importPlan, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: "litellm_organization", Config: importConfig, PriorState: importedRead.NewState, ProposedNewState: importedRead.NewState, PriorPrivate: importedRead.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(importPlan.Diagnostics) || protocolPrivateHasKey(t, importPlan.PlannedPrivate, organizationModelRPMOwnedPrivateKey) {
+		t.Fatalf("import omission safety: %v %v private=%x", err, importPlan.Diagnostics, importPlan.PlannedPrivate)
 	}
 }
 

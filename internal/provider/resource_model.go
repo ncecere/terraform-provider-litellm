@@ -731,7 +731,14 @@ func (r *ModelResource) readModelWithOwnership(ctx context.Context, data *ModelR
 		if err := validateImportedObjectIdentity(true, "model", modelInfo, "id", data.ID.ValueString()); err != nil {
 			return err
 		}
-		if _, err := requireImportedObjectField(true, "model", result, "litellm_params"); err != nil {
+		if err := requireImportedStringField(true, "model", modelInfo, "base_model"); err != nil {
+			return err
+		}
+		litellmParams, err := requireImportedObjectField(true, "model", result, "litellm_params")
+		if err != nil {
+			return err
+		}
+		if err := requireImportedStringField(true, "model", litellmParams, "custom_llm_provider"); err != nil {
 			return err
 		}
 		if err := requireImportedStringField(true, "model", result, "model_name"); err != nil {
