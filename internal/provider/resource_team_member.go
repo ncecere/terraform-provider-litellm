@@ -199,6 +199,10 @@ func (r *TeamMemberResource) Create(ctx context.Context, req resource.CreateRequ
 }
 
 func (r *TeamMemberResource) readTeamMember(ctx context.Context, data *TeamMemberResourceModel) (bool, error) {
+	return r.readTeamMemberWithNumericOwnership(ctx, data, false)
+}
+
+func (r *TeamMemberResource) readTeamMemberWithNumericOwnership(ctx context.Context, data *TeamMemberResourceModel, imported bool) (bool, error) {
 	endpoint := fmt.Sprintf("/team/info?team_id=%s", url.QueryEscape(data.TeamID.ValueString()))
 	var result map[string]interface{}
 	if err := r.client.DoRequestWithResponse(ctx, "GET", endpoint, nil, &result); err != nil {
@@ -210,6 +214,22 @@ func (r *TeamMemberResource) readTeamMember(ctx context.Context, data *TeamMembe
 	if nested, ok := result["team_info"].(map[string]interface{}); ok {
 		teamInfo = nested
 	}
+	if imported {
+		validatedTeam, err := requireImportedObjectField(true, "team member", result, "team_info")
+		if err != nil {
+			return false, err
+		}
+		teamInfo = validatedTeam
+		if err := validateImportedObjectIdentity(true, "team member", teamInfo, "team_id", data.TeamID.ValueString()); err != nil {
+			return false, err
+		}
+		if _, err := requireImportedArrayField(true, "team member", teamInfo, "members_with_roles"); err != nil {
+			return false, err
+		}
+		if _, err := requireImportedArrayField(true, "team member", result, "team_memberships"); err != nil {
+			return false, err
+		}
+	}
 	if members, ok := teamInfo["members_with_roles"].([]interface{}); ok {
 		for _, rawMember := range members {
 			member, ok := rawMember.(map[string]interface{})
@@ -217,7 +237,11 @@ func (r *TeamMemberResource) readTeamMember(ctx context.Context, data *TeamMembe
 				continue
 			}
 			rosterFound = true
-			if role, ok := member["role"].(string); ok && role != "" {
+			role, roleOK := member["role"].(string)
+			if imported && (!roleOK || role == "") {
+				return false, fmt.Errorf("team member import read response is missing the authoritative member role")
+			}
+			if roleOK && role != "" {
 				data.Role = types.StringValue(role)
 			}
 			if email, ok := member["user_email"].(string); ok && email != "" {
@@ -242,12 +266,9 @@ func (r *TeamMemberResource) readTeamMember(ctx context.Context, data *TeamMembe
 		return false, nil
 	}
 
-	if !data.MaxBudgetInTeam.IsNull() || data.MaxBudgetInTeam.IsUnknown() {
-		if value, ok := budget["max_budget"].(float64); ok {
-			data.MaxBudgetInTeam = types.Float64Value(value)
-		} else {
-			data.MaxBudgetInTeam = types.Float64Null()
-		}
+	budgetOwned := imported || (!data.MaxBudgetInTeam.IsNull() && !data.MaxBudgetInTeam.IsUnknown())
+	if err := updateFloat64FromAPI(&data.MaxBudgetInTeam, budget, budgetOwned, budgetOwned, "max_budget"); err != nil {
+		return false, err
 	}
 	if !data.BudgetDuration.IsNull() || data.BudgetDuration.IsUnknown() {
 		if value, ok := budget["budget_duration"].(string); ok && value != "" {
@@ -264,11 +285,14 @@ func (r *TeamMemberResource) Read(ctx context.Context, req resource.ReadRequest,
 	var data TeamMemberResourceModel
 
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
+	importedMarker, privateDiags := req.Private.GetKey(ctx, numericImportedPrivateKey)
+	resp.Diagnostics.Append(privateDiags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	imported := string(importedMarker) == "true"
 
-	exists, err := r.readTeamMember(ctx, &data)
+	exists, err := r.readTeamMemberWithNumericOwnership(ctx, &data, imported)
 	if err != nil {
 		if IsNotFoundError(err) {
 			resp.State.RemoveResource(ctx)
@@ -283,6 +307,9 @@ func (r *TeamMemberResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	if !resp.Diagnostics.HasError() && imported {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, numericImportedPrivateKey, nil)...)
+	}
 }
 
 func (r *TeamMemberResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -356,6 +383,9 @@ func (r *TeamMemberResource) ImportState(ctx context.Context, req resource.Impor
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), req.ID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("team_id"), parts[0])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("user_id"), parts[1])...)
+	if resp.Private != nil {
+		resp.Diagnostics.Append(resp.Private.SetKey(ctx, numericImportedPrivateKey, []byte("true"))...)
+	}
 }
 
 // applyTeamMemberNullableClears mutates updateReq to send explicit JSON null for
