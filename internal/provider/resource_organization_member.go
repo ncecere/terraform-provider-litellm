@@ -50,7 +50,13 @@ type organizationMemberAPIModel struct {
 	OrganizationID     string          `json:"organization_id"`
 	UserRole           *string         `json:"user_role"`
 	UserEmail          *string         `json:"user_email"`
+	BudgetID           *string         `json:"budget_id"`
 	LiteLLMBudgetTable json.RawMessage `json:"litellm_budget_table"`
+}
+
+type organizationMemberBudgetAPIModel struct {
+	BudgetID  *string  `json:"budget_id"`
+	MaxBudget *float64 `json:"max_budget"`
 }
 
 type organizationMemberUserAPIModel struct {
@@ -92,7 +98,7 @@ func (r *OrganizationMemberResource) Schema(ctx context.Context, req resource.Sc
 				},
 			},
 			"user_id": schema.StringAttribute{
-				Description: "The user ID to add. Either user_id or user_email must be provided. When both are set, LiteLLM resolves the membership by user_id. Email-only creates are resolved to a canonical user_id after creation.",
+				Description: "The user ID to add. Either user_id or user_email must be provided. When both are set, LiteLLM first looks up user_id and falls back to an existing user_email if that ID does not exist. Email-resolved creates are stored with the canonical user_id returned by LiteLLM.",
 				Optional:    true,
 				Computed:    true,
 				PlanModifiers: []planmodifier.String{
@@ -254,14 +260,22 @@ func applyOrganizationMemberResponse(data *OrganizationMemberResourceModel, memb
 	}
 
 	if string(member.LiteLLMBudgetTable) == "null" {
+		if member.BudgetID != nil && *member.BudgetID != "" {
+			return fmt.Errorf("membership budget_id %q has a null litellm_budget_table", *member.BudgetID)
+		}
 		data.MaxBudgetInOrganization = types.Float64Null()
 		return nil
 	}
-	var budget struct {
-		MaxBudget *float64 `json:"max_budget"`
-	}
+	var budget organizationMemberBudgetAPIModel
 	if err := json.Unmarshal(member.LiteLLMBudgetTable, &budget); err != nil {
 		return fmt.Errorf("invalid litellm_budget_table: %w", err)
+	}
+	if member.BudgetID != nil && *member.BudgetID != "" {
+		if budget.BudgetID == nil || *budget.BudgetID != *member.BudgetID {
+			return fmt.Errorf("litellm_budget_table budget_id does not match membership budget_id %q", *member.BudgetID)
+		}
+	} else if budget.BudgetID != nil && *budget.BudgetID != "" {
+		return fmt.Errorf("litellm_budget_table has budget_id %q but the membership does not", *budget.BudgetID)
 	}
 	if budget.MaxBudget == nil {
 		data.MaxBudgetInOrganization = types.Float64Null()
@@ -299,11 +313,12 @@ func decodeOrganizationMemberAddResponse(raw json.RawMessage, data *Organization
 	if userID == "" && (response.UpdatedUsers[0].UserEmail == nil || *response.UpdatedUsers[0].UserEmail != userEmail) {
 		return member, fmt.Errorf("add response user_email does not match the requested email identity")
 	}
-	if member.UserRole == nil || !isOrganizationMemberRole(*member.UserRole) {
-		return member, fmt.Errorf("updated membership has missing or unsupported user_role")
+	validated := *data
+	if err := applyOrganizationMemberResponse(&validated, member); err != nil {
+		return member, fmt.Errorf("invalid updated membership: %w", err)
 	}
-	if *member.UserRole != data.Role.ValueString() {
-		return member, fmt.Errorf("updated membership user_role %q does not match requested role %q", *member.UserRole, data.Role.ValueString())
+	if validated.Role.ValueString() != data.Role.ValueString() {
+		return member, fmt.Errorf("updated membership user_role %q does not match requested role %q", validated.Role.ValueString(), data.Role.ValueString())
 	}
 	return member, nil
 }
@@ -332,6 +347,41 @@ func (r *OrganizationMemberResource) doOrganizationMemberMutation(ctx context.Co
 		return true, nil, fmt.Errorf("successful response body is empty or malformed JSON")
 	}
 	return true, json.RawMessage(body), nil
+}
+
+// hydrateOrganizationMemberBudget handles a v1.98.0 compatibility gap:
+// /organization/info declares the nested budget in its response model, but its
+// Prisma include only loads each member's user relation. When a membership has
+// a budget_id and the relation is consequently null or omitted, /budget/info
+// is the authoritative read-only fallback for the same budget row.
+func (r *OrganizationMemberResource) hydrateOrganizationMemberBudget(ctx context.Context, member *organizationMemberAPIModel) error {
+	if len(member.LiteLLMBudgetTable) > 0 && string(member.LiteLLMBudgetTable) != "null" {
+		return nil
+	}
+	if member.BudgetID == nil || *member.BudgetID == "" {
+		if len(member.LiteLLMBudgetTable) == 0 {
+			return fmt.Errorf("membership is missing litellm_budget_table")
+		}
+		return nil
+	}
+
+	var budgets []json.RawMessage
+	request := map[string]interface{}{"budgets": []string{*member.BudgetID}}
+	if err := r.client.DoRequestWithResponse(ctx, http.MethodPost, "/budget/info", request, &budgets); err != nil {
+		return fmt.Errorf("unable to read membership budget_id %q: %w", *member.BudgetID, err)
+	}
+	if len(budgets) != 1 {
+		return fmt.Errorf("budget info response for budget_id %q must contain exactly one budget", *member.BudgetID)
+	}
+	var budget organizationMemberBudgetAPIModel
+	if err := json.Unmarshal(budgets[0], &budget); err != nil {
+		return fmt.Errorf("invalid budget info response for budget_id %q: %w", *member.BudgetID, err)
+	}
+	if budget.BudgetID == nil || *budget.BudgetID != *member.BudgetID {
+		return fmt.Errorf("budget info response does not match membership budget_id %q", *member.BudgetID)
+	}
+	member.LiteLLMBudgetTable = budgets[0]
+	return nil
 }
 
 func (r *OrganizationMemberResource) readOrganizationMember(ctx context.Context, data *OrganizationMemberResourceModel) (bool, error) {
@@ -372,6 +422,9 @@ func (r *OrganizationMemberResource) readOrganizationMember(ctx context.Context,
 		if !matchOrganizationMember(member.UserID, memberEmail, userID, userEmail) {
 			continue
 		}
+		if err := r.hydrateOrganizationMemberBudget(ctx, &member); err != nil {
+			return false, err
+		}
 		if err := applyOrganizationMemberResponse(data, member); err != nil {
 			return false, err
 		}
@@ -390,9 +443,33 @@ func matchOrganizationMember(memberUserID, memberUserEmail, targetUserID, target
 	return false
 }
 
+// readOrganizationMemberWithEmailFallback mirrors member_add identity
+// resolution when both inputs are configured. LiteLLM first looks up user_id,
+// but if that user does not exist it can resolve an existing user_email to a
+// different canonical ID. Normal lifecycle reads deliberately remain pinned to
+// the canonical user_id; this fallback is only for create preflight/recovery.
+func (r *OrganizationMemberResource) readOrganizationMemberWithEmailFallback(ctx context.Context, data *OrganizationMemberResourceModel) (bool, error) {
+	exists, err := r.readOrganizationMember(ctx, data)
+	if err != nil || exists {
+		return exists, err
+	}
+	userID, userEmail, identityErr := organizationMemberIdentity(data)
+	if identityErr != nil || userID == "" || userEmail == "" {
+		return false, identityErr
+	}
+	byEmail := *data
+	byEmail.UserID = types.StringNull()
+	exists, err = r.readOrganizationMember(ctx, &byEmail)
+	if err != nil || !exists {
+		return exists, err
+	}
+	*data = byEmail
+	return true, nil
+}
+
 func (r *OrganizationMemberResource) recoverOwnedOrganizationMember(ctx context.Context, owned OrganizationMemberResourceModel) (OrganizationMemberResourceModel, bool, error) {
 	observed := owned
-	exists, err := r.readOrganizationMember(ctx, &observed)
+	exists, err := r.readOrganizationMemberWithEmailFallback(ctx, &observed)
 	if err != nil || !exists {
 		return owned, exists, err
 	}
@@ -414,7 +491,7 @@ func (r *OrganizationMemberResource) Create(ctx context.Context, req resource.Cr
 	// adopted because LiteLLM provides no operation identity that proves whether
 	// this request or a concurrent actor created it.
 	preflight := data
-	preexisting, err := r.readOrganizationMember(ctx, &preflight)
+	preexisting, err := r.readOrganizationMemberWithEmailFallback(ctx, &preflight)
 	if err != nil {
 		resp.Diagnostics.AddError("Organization Member Preflight Error", fmt.Sprintf("Unable to verify that the organization member does not already exist: %s", err))
 		return
@@ -432,7 +509,7 @@ func (r *OrganizationMemberResource) Create(ctx context.Context, req resource.Cr
 	accepted, rawAddResponse, addErr := r.doOrganizationMemberMutation(ctx, http.MethodPost, "/organization/member_add", addRequest)
 	if addErr != nil && !accepted {
 		postflight := data
-		exists, verifyErr := r.readOrganizationMember(ctx, &postflight)
+		exists, verifyErr := r.readOrganizationMemberWithEmailFallback(ctx, &postflight)
 		if verifyErr == nil && exists {
 			resp.Diagnostics.AddError(
 				"Ambiguous Organization Member Creation",
@@ -532,7 +609,7 @@ func (r *OrganizationMemberResource) Create(ctx context.Context, req resource.Cr
 		resp.Diagnostics.AddError("Organization Member Missing After Create", "LiteLLM accepted the create request, but the user is not present in the organization's members array. The provider retained the owned identity in state.")
 		return
 	}
-	if observed.Role.ValueString() != data.Role.ValueString() || (!data.MaxBudgetInOrganization.IsNull() && (observed.MaxBudgetInOrganization.IsNull() || observed.MaxBudgetInOrganization.ValueFloat64() != data.MaxBudgetInOrganization.ValueFloat64())) {
+	if observed.Role.ValueString() != data.Role.ValueString() || !sameOrganizationMemberBudget(observed.MaxBudgetInOrganization, data.MaxBudgetInOrganization) {
 		resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
 		resp.Diagnostics.AddError("Organization Member Create Verification Failed", "The authoritative organization member role or nested budget does not match the requested value.")
 		return
@@ -580,6 +657,7 @@ func (r *OrganizationMemberResource) Update(ctx context.Context, req resource.Up
 	desiredRole := data.Role.ValueString()
 	desiredBudget := data.MaxBudgetInOrganization
 	if !state.MaxBudgetInOrganization.IsNull() && data.MaxBudgetInOrganization.IsNull() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		resp.Diagnostics.AddError(
 			"Unsupported Organization Member Budget Clear",
 			"LiteLLM v1.98.0 ignores max_budget_in_organization=null on /organization/member_update, so the provider did not send a mutation that would falsely report a clear. Replace the membership to remove its effective member budget.",
@@ -612,13 +690,30 @@ func (r *OrganizationMemberResource) Update(ctx context.Context, req resource.Up
 		}
 	}
 	if updateErr != nil {
-		if accepted {
-			observed := state
-			if exists, readErr := r.readOrganizationMember(ctx, &observed); readErr == nil && exists {
-				resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
-			}
+		// A transport failure can be ambiguous even before an HTTP status is
+		// available, and a 2xx response can be malformed after the mutation was
+		// committed. Always reconcile after a sent update and write either the
+		// observed state or the prior state before returning the diagnostic.
+		observed := state
+		exists, readErr := r.readOrganizationMember(ctx, &observed)
+		switch {
+		case readErr == nil && exists:
+			resp.Diagnostics.Append(resp.State.Set(ctx, &observed)...)
+		case readErr == nil && !exists:
+			resp.State.RemoveResource(ctx)
+		case IsAPIErrorStatus(readErr, http.StatusNotFound):
+			resp.State.RemoveResource(ctx)
+		default:
+			resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 		}
-		resp.Diagnostics.AddError("Organization Member Update Error", fmt.Sprintf("Unable to confirm organization member update: %s", updateErr))
+		detail := fmt.Sprintf("Unable to confirm organization member update: %s", updateErr)
+		if readErr != nil && !IsAPIErrorStatus(readErr, http.StatusNotFound) {
+			detail = fmt.Sprintf("%s. State reconciliation also failed: %s", detail, readErr)
+		}
+		if accepted {
+			detail = "LiteLLM accepted the update, but its response could not be confirmed. " + detail
+		}
+		resp.Diagnostics.AddError("Organization Member Update Error", detail)
 		return
 	}
 
