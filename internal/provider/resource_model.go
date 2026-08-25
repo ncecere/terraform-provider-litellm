@@ -702,27 +702,45 @@ func (r *ModelResource) readModelWithOwnership(ctx context.Context, data *ModelR
 		return err
 	}
 
-	// The /model/info endpoint returns {"data": [{...}]}, extract the first element.
-	// Imports require that authoritative envelope and exact model_info.id before
-	// any API value can be adopted or the one-time marker can be cleared.
+	// /model/info normally returns {"data": [{...}]}. In v1.98's
+	// user_model mode, the same endpoint legitimately returns {"data": {...}}.
+	// Normalize both exact envelopes before applying the same identity and
+	// required-field authority checks.
 	result := rawResult
-	if dataArr, ok := rawResult["data"].([]interface{}); ok && len(dataArr) > 0 {
-		if firstItem, ok := dataArr[0].(map[string]interface{}); ok {
-			result = firstItem
+	dataValue, dataPresent := rawResult["data"]
+	switch data := dataValue.(type) {
+	case []interface{}:
+		if len(data) > 0 {
+			if firstItem, ok := data[0].(map[string]interface{}); ok {
+				result = firstItem
+			}
+		}
+	case map[string]interface{}:
+		if data != nil {
+			result = data
 		}
 	}
 	if ownership.imported {
-		dataArr, err := requireImportedArrayField(true, "model", rawResult, "data")
-		if err != nil || len(dataArr) != 1 {
-			if err != nil {
-				return err
+		switch data := dataValue.(type) {
+		case []interface{}:
+			if len(data) != 1 {
+				return fmt.Errorf("model import read response did not contain exactly one model")
 			}
-			return fmt.Errorf("model import read response did not contain exactly one model")
-		}
-		var ok bool
-		result, ok = dataArr[0].(map[string]interface{})
-		if !ok || result == nil {
-			return fmt.Errorf("model import read response contains an invalid model object")
+			var ok bool
+			result, ok = data[0].(map[string]interface{})
+			if !ok || result == nil {
+				return fmt.Errorf("model import read response contains an invalid model object")
+			}
+		case map[string]interface{}:
+			if data == nil {
+				return fmt.Errorf("model import read response contains an invalid model object")
+			}
+			result = data
+		default:
+			if !dataPresent {
+				return fmt.Errorf("model import read response is missing a required data field")
+			}
+			return fmt.Errorf("model import read response contains an invalid data field")
 		}
 		modelInfo, err := requireImportedObjectField(true, "model", result, "model_info")
 		if err != nil {

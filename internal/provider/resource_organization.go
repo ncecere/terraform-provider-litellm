@@ -390,17 +390,12 @@ func (r *OrganizationResource) readOrganizationWithNumericOwnership(ctx context.
 		return err
 	}
 
-	// The /organization/info endpoint may return data nested inside "organization_info".
+	// LiteLLM v1.98 returns the organization object flat. Keep compatibility
+	// with deployments that wrap the same object in "organization_info"; both
+	// shapes are authoritative for import once identity and required fields pass.
 	orgInfo := result
 	if nested, ok := result["organization_info"].(map[string]interface{}); ok {
 		orgInfo = nested
-	}
-	if imported {
-		validated, err := requireImportedObjectField(true, "organization", result, "organization_info")
-		if err != nil {
-			return err
-		}
-		orgInfo = validated
 	}
 	if err := validateImportedObjectIdentity(imported, "organization", orgInfo, "organization_id", orgID); err != nil {
 		return err

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -24,6 +25,29 @@ func protocolPrivateHasKey(t *testing.T, private []byte, key string) bool {
 	}
 	_, exists := values[key]
 	return exists
+}
+
+func configuredImportProtocolServer(t *testing.T, ctx context.Context, apiBase string) (tfprotov6.ProviderServer, *tfprotov6.GetProviderSchemaResponse) {
+	t.Helper()
+	protocolServer := providerserver.NewProtocol6(New("test")())()
+	schemas, err := protocolServer.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(schemas.Diagnostics) {
+		t.Fatalf("schema: %v, %v", err, schemas.Diagnostics)
+	}
+	providerValue, err := tftypes.ValueFromJSON(
+		[]byte(`{"api_base":"`+apiBase+`","api_key":"test-key","insecure_skip_verify":null,"litellm_changed_by":null}`),
+		schemas.Provider.ValueType(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configured, err := protocolServer.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{
+		Config: accessGroupProtocolDynamicValue(t, schemas.Provider, providerValue),
+	})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(configured.Diagnostics) {
+		t.Fatalf("configure: %v, %v", err, configured.Diagnostics)
+	}
+	return protocolServer, schemas
 }
 
 func TestModelImportPartialResponsesRetainStateUntilCompleteAdoption(t *testing.T) {
@@ -108,6 +132,218 @@ func TestModelImportPartialResponsesRetainStateUntilCompleteAdoption(t *testing.
 		if err := attributes[field].As(&got); err != nil || got != want {
 			t.Fatalf("adopted %s = %q, want %q (error %v)", field, got, want, err)
 		}
+	}
+}
+
+func TestOrganizationImportAcceptsFlatAndNestedAuthoritativeEnvelopes(t *testing.T) {
+	tests := []struct {
+		name      string
+		responses []string
+	}{
+		{
+			name: "flat v1.98 object",
+			responses: []string{
+				"",
+				`{}`,
+				`{"organization_id":"wrong-organization","organization_alias":"wrong"}`,
+				`{"organization_id":"org-import"}`,
+				`{"organization_id":"org-import","organization_alias":"imported","litellm_budget_table":{"tpm_limit":9007199254740993}}`,
+			},
+		},
+		{
+			name: "nested organization_info object",
+			responses: []string{
+				"",
+				`{}`,
+				`{"organization_info":{"organization_id":"wrong-organization","organization_alias":"wrong"}}`,
+				`{"organization_info":{"organization_id":"org-import"}}`,
+				`{"organization_info":{"organization_id":"org-import","organization_alias":"imported","litellm_budget_table":{"tpm_limit":9007199254740993}}}`,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			var reads atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "application/json")
+				index := int(reads.Add(1)) - 1
+				if index >= len(test.responses) {
+					index = len(test.responses) - 1
+				}
+				_, _ = writer.Write([]byte(test.responses[index]))
+			}))
+			defer server.Close()
+
+			protocolServer, schemas := configuredImportProtocolServer(t, ctx, server.URL)
+			imported, err := protocolServer.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{
+				TypeName: "litellm_organization",
+				ID:       "org-import",
+			})
+			if err != nil || accessGroupProtocolDiagnosticsHaveError(imported.Diagnostics) || len(imported.ImportedResources) != 1 {
+				t.Fatalf("import: %v, %v", err, imported.Diagnostics)
+			}
+
+			currentState := imported.ImportedResources[0].State
+			private := imported.ImportedResources[0].Private
+			schema := schemas.ResourceSchemas["litellm_organization"]
+			for index := 0; index < len(test.responses)-1; index++ {
+				response, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+					TypeName:     "litellm_organization",
+					CurrentState: currentState,
+					Private:      private,
+				})
+				if err != nil || !accessGroupProtocolDiagnosticsHaveError(response.Diagnostics) {
+					t.Fatalf("invalid response %d was accepted: %v, %v", index, err, response.Diagnostics)
+				}
+				if !protocolPrivateHasKey(t, response.Private, numericImportedPrivateKey) {
+					t.Fatalf("invalid response %d cleared the import marker", index)
+				}
+				before, _ := currentState.Unmarshal(schema.ValueType())
+				after, _ := response.NewState.Unmarshal(schema.ValueType())
+				if !before.Equal(after) {
+					t.Fatalf("invalid response %d changed prior state", index)
+				}
+				currentState, private = response.NewState, response.Private
+			}
+
+			adopted, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+				TypeName:     "litellm_organization",
+				CurrentState: currentState,
+				Private:      private,
+			})
+			if err != nil || accessGroupProtocolDiagnosticsHaveError(adopted.Diagnostics) {
+				t.Fatalf("authoritative response: %v, %v", err, adopted.Diagnostics)
+			}
+			if protocolPrivateHasKey(t, adopted.Private, numericImportedPrivateKey) {
+				t.Fatal("authoritative response retained the import marker")
+			}
+			attributes := protocolAttributeMap(t, schema, adopted.NewState)
+			if got := protocolInt64(t, attributes["tpm_limit"]); got != 9007199254740993 {
+				t.Fatalf("exact imported TPM = %d", got)
+			}
+			steady, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+				TypeName:     "litellm_organization",
+				CurrentState: adopted.NewState,
+				Private:      adopted.Private,
+			})
+			if err != nil || accessGroupProtocolDiagnosticsHaveError(steady.Diagnostics) {
+				t.Fatalf("steady read: %v, %v", err, steady.Diagnostics)
+			}
+			adoptedValue, _ := adopted.NewState.Unmarshal(schema.ValueType())
+			steadyValue, _ := steady.NewState.Unmarshal(schema.ValueType())
+			if !adoptedValue.Equal(steadyValue) {
+				t.Fatal("steady read drifted after import adoption")
+			}
+		})
+	}
+}
+
+func TestModelImportAcceptsSingleObjectDataEnvelope(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"data":{"model_name":"imported","litellm_params":{"custom_llm_provider":"anthropic","model":"anthropic/claude","tpm":9007199254740993},"model_info":{"id":"model-import","base_model":"claude"}}}`))
+	}))
+	defer server.Close()
+
+	protocolServer, schemas := configuredImportProtocolServer(t, ctx, server.URL)
+	imported, err := protocolServer.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "litellm_model", ID: "model-import"})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(imported.Diagnostics) || len(imported.ImportedResources) != 1 {
+		t.Fatalf("import: %v, %v", err, imported.Diagnostics)
+	}
+	resourceState := imported.ImportedResources[0]
+	adopted, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName:     "litellm_model",
+		CurrentState: resourceState.State,
+		Private:      resourceState.Private,
+	})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(adopted.Diagnostics) {
+		t.Fatalf("single-object read: %v, %v", err, adopted.Diagnostics)
+	}
+	if protocolPrivateHasKey(t, adopted.Private, modelImportedPrivateKey) {
+		t.Fatal("single-object response retained the import marker")
+	}
+	schema := schemas.ResourceSchemas["litellm_model"]
+	attributes := protocolAttributeMap(t, schema, adopted.NewState)
+	if got := protocolInt64(t, attributes["tpm"]); got != 9007199254740993 {
+		t.Fatalf("exact imported TPM = %d", got)
+	}
+	steady, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName:     "litellm_model",
+		CurrentState: adopted.NewState,
+		Private:      adopted.Private,
+	})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(steady.Diagnostics) {
+		t.Fatalf("steady single-object read: %v, %v", err, steady.Diagnostics)
+	}
+	adoptedValue, _ := adopted.NewState.Unmarshal(schema.ValueType())
+	steadyValue, _ := steady.NewState.Unmarshal(schema.ValueType())
+	if !adoptedValue.Equal(steadyValue) {
+		t.Fatal("steady single-object read drifted after import adoption")
+	}
+}
+
+func TestMCPServerImportAcceptsCollectionFallbackEnvelope(t *testing.T) {
+	ctx := context.Background()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/v1/mcp/server/mcp-import":
+			http.Error(writer, `{"error":"individual read unavailable"}`, http.StatusInternalServerError)
+		case "/v1/mcp/server":
+			_, _ = writer.Write([]byte(`[{"server_id":"mcp-import","server_name":"imported","url":"https://mcp.example.test","transport":"http","mcp_info":{"mcp_server_cost_info":{"default_cost_per_query":0.125}}}]`))
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	protocolServer, schemas := configuredImportProtocolServer(t, ctx, server.URL)
+	imported, err := protocolServer.ImportResourceState(ctx, &tfprotov6.ImportResourceStateRequest{TypeName: "litellm_mcp_server", ID: "mcp-import"})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(imported.Diagnostics) || len(imported.ImportedResources) != 1 {
+		t.Fatalf("import: %v, %v", err, imported.Diagnostics)
+	}
+	resourceState := imported.ImportedResources[0]
+	adopted, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName:     "litellm_mcp_server",
+		CurrentState: resourceState.State,
+		Private:      resourceState.Private,
+	})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(adopted.Diagnostics) {
+		t.Fatalf("collection fallback read: %v, %v", err, adopted.Diagnostics)
+	}
+	if protocolPrivateHasKey(t, adopted.Private, numericImportedPrivateKey) {
+		t.Fatal("collection fallback retained the import marker")
+	}
+	attributes := protocolAttributeMap(t, schemas.ResourceSchemas["litellm_mcp_server"], adopted.NewState)
+	costInfo := protocolNestedAttribute(t, attributes["mcp_info"], "mcp_server_cost_info")
+	costs := map[string]tftypes.Value{}
+	if err := costInfo.As(&costs); err != nil {
+		t.Fatal(err)
+	}
+	var cost big.Float
+	if err := costs["default_cost_per_query"].As(&cost); err != nil {
+		t.Fatal(err)
+	}
+	value, _ := cost.Float64()
+	if value != 0.125 {
+		t.Fatalf("default MCP cost = %v", value)
+	}
+	steady, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName:     "litellm_mcp_server",
+		CurrentState: adopted.NewState,
+		Private:      adopted.Private,
+	})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(steady.Diagnostics) {
+		t.Fatalf("steady collection fallback read: %v, %v", err, steady.Diagnostics)
+	}
+	schema := schemas.ResourceSchemas["litellm_mcp_server"]
+	adoptedValue, _ := adopted.NewState.Unmarshal(schema.ValueType())
+	steadyValue, _ := steady.NewState.Unmarshal(schema.ValueType())
+	if !adoptedValue.Equal(steadyValue) {
+		t.Fatal("steady collection fallback read drifted after import adoption")
 	}
 }
 
