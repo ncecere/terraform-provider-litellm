@@ -112,15 +112,16 @@ func TestReadCredential(t *testing.T) {
 	t.Parallel()
 
 	server, client := jsonServer(t, map[string]interface{}{
-		"credential_name": "openai-prod",
-		"credential_info": map[string]interface{}{"env": "prod"},
+		"credential_name":   "openai-prod",
+		"credential_info":   map[string]interface{}{"env": "prod"},
+		"credential_values": map[string]interface{}{},
 	})
 	defer server.Close()
 
 	r := &CredentialResource{client: client}
 	data := &CredentialResourceModel{
 		CredentialName: types.StringValue("openai-prod"),
-		CredentialInfo: stringMapValue(map[string]string{"env": "old"}),
+		CredentialInfo: types.DynamicValue(stringMapValue(map[string]string{"env": "old"})),
 	}
 	if err := r.readCredential(context.Background(), data); err != nil {
 		t.Fatalf("readCredential: %v", err)
@@ -129,8 +130,10 @@ func TestReadCredential(t *testing.T) {
 	if data.ID.ValueString() != "openai-prod" {
 		t.Errorf("id = %q", data.ID.ValueString())
 	}
-	var info map[string]string
-	data.CredentialInfo.ElementsAs(context.Background(), &info, false)
+	info, err := credentialDynamicToJSON(data.CredentialInfo)
+	if err != nil {
+		t.Fatalf("decode credential_info: %v", err)
+	}
 	if info["env"] != "prod" {
 		t.Errorf("credential_info[env] = %q", info["env"])
 	}
@@ -299,7 +302,9 @@ func TestReadCredentialWithRetrySucceedsFirstTry(t *testing.T) {
 	t.Parallel()
 
 	server, client := jsonServer(t, map[string]interface{}{
-		"credential_name": "cred-1",
+		"credential_name":   "cred-1",
+		"credential_info":   map[string]interface{}{},
+		"credential_values": map[string]interface{}{},
 	})
 	defer server.Close()
 

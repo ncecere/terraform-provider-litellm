@@ -100,8 +100,8 @@ func TestBuildCredentialRequest(t *testing.T) {
 	data := &CredentialResourceModel{
 		CredentialName:   types.StringValue("openai-prod"),
 		ModelID:          types.StringValue("model-1"),
-		CredentialInfo:   stringMapValue(map[string]string{"env": "prod"}),
-		CredentialValues: stringMapValue(map[string]string{"api_key": "sk-secret"}),
+		CredentialInfo:   types.DynamicValue(stringMapValue(map[string]string{"env": "prod"})),
+		CredentialValues: types.DynamicValue(stringMapValue(map[string]string{"api_key": "sk-secret"})),
 	}
 
 	req := r.buildCredentialRequest(context.Background(), data)
