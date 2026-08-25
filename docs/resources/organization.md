@@ -77,8 +77,8 @@ The following arguments are supported:
 - `max_budget` - (Float64) Maximum budget allowed for the organization.
 - `tpm_limit` - (Int64) Tokens per minute limit for the organization.
 - `rpm_limit` - (Int64) Requests per minute limit for the organization.
-- `model_rpm_limit` - (Map of Int64) Per-model requests per minute limits.
-- `model_tpm_limit` - (Map of Int64) Per-model tokens per minute limits.
+- `model_rpm_limit` - (Map of Int64) Per-model requests per minute limits. LiteLLM v1.98 merges this metadata map; adding or changing keys updates in place, while removing a Terraform-owned key replaces the organization.
+- `model_tpm_limit` - (Map of Int64) Per-model tokens per minute limits. LiteLLM v1.98 merges this metadata map; adding or changing keys updates in place, while removing a Terraform-owned key replaces the organization.
 - `budget_duration` - (String) Duration of the budget window (e.g., `"30d"`, `"1h"`, `"7d"`).
 - `metadata` - (Map of String) Metadata associated with the organization. Values are strings; use `jsonencode()` for complex values (objects, arrays) — they will be sent as native JSON to the API.
 - `blocked` - (Bool) Whether the organization is blocked from making requests.
@@ -105,3 +105,6 @@ terraform import litellm_organization.example <organization-id>
 - Teams belong to organizations.
 - Budget limits at the organization level apply to all teams within it.
 - The `metadata` attribute is a map of strings. Use `jsonencode()` for complex values (objects, arrays) — they will be sent as native JSON to the API.
+- LiteLLM stores per-model RPM and TPM limits inside organization metadata. The provider reads those reserved keys through `model_rpm_limit` and `model_tpm_limit`; do not duplicate them in `metadata`.
+- LiteLLM v1.98 treats an empty per-model limit object as a merge no-op, not a clear. Terraform therefore replaces an organization when a known Terraform-owned key is removed or a known nonempty owned map becomes empty. Imported, upgraded, unknown, and omitted maps are not replaced merely because API-visible keys exist; configure the keys first to establish ownership before a later removal.
+- Organization replacement also replaces the organization ID when `organization_id` is generated. Review dependent teams and memberships before applying a per-model-key removal, or use an explicitly configured `organization_id` when stable replacement identity is required.

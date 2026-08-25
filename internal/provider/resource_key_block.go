@@ -430,7 +430,10 @@ func (r *KeyBlockResource) UpgradeState(ctx context.Context) map[int64]resource.
 
 				var rawID string
 				if raw, ok := priorState["id"]; ok {
-					_ = json.Unmarshal(raw, &rawID)
+					if err := json.Unmarshal(raw, &rawID); err != nil {
+						resp.Diagnostics.AddError("Unable to Upgrade Key Block State", "The prior state does not contain a valid key identity.")
+						return
+					}
 				}
 				if rawID == "" {
 					resp.Diagnostics.AddError("Unable to Upgrade Key Block State", "The prior state does not contain a valid key identity.")

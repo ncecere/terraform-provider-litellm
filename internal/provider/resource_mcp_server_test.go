@@ -382,7 +382,7 @@ func TestReadMCPServerReadsNestedToolCostMap(t *testing.T) {
 		},
 	}
 
-	if err := r.readMCPServer(context.Background(), &data); err != nil {
+	if err := r.readMCPServerWithNumericOwnership(context.Background(), &data, true); err != nil {
 		t.Fatalf("readMCPServer returned error: %v", err)
 	}
 

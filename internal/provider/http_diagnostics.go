@@ -157,7 +157,7 @@ func classifyRequestSafety(request *http.Request, relativePath string, body []by
 		return safety
 	}
 	var value interface{}
-	if err := json.Unmarshal(body, &value); err != nil {
+	if err := decodeJSONUseNumber(body, &value); err != nil {
 		// A request body the classifier cannot understand must fail closed.
 		safety.suppressDetail = true
 		return safety
@@ -310,7 +310,7 @@ func safeResponseDetail(body []byte, contentType string, safety requestSafety) (
 	}
 
 	var decoded interface{}
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	if err := decodeJSONUseNumber(body, &decoded); err != nil {
 		return "", true
 	}
 	root, ok := decoded.(map[string]interface{})

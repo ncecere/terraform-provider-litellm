@@ -335,7 +335,7 @@ func decodeListObject(raw json.RawMessage, endpoint, itemName string) (map[strin
 		return nil, fmt.Errorf("%s returned an invalid %s; expected a JSON object", endpoint, itemName)
 	}
 	var item map[string]interface{}
-	if err := json.Unmarshal(trimmed, &item); err != nil || item == nil {
+	if err := decodeJSONUseNumber(trimmed, &item); err != nil || item == nil {
 		return nil, fmt.Errorf("%s returned a malformed %s object", endpoint, itemName)
 	}
 	return item, nil
