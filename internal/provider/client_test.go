@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +21,71 @@ type failingReadCloser struct{ err error }
 
 func (r failingReadCloser) Read([]byte) (int, error) { return 0, r.err }
 func (r failingReadCloser) Close() error             { return nil }
+
+func TestClientPreservesGenericJSONNumbers(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"items":[{"limit":9007199254740993,"cost":12.5}],"maximum":9223372036854775807}`))
+	}))
+	defer server.Close()
+
+	client := &Client{APIBase: server.URL, APIKey: "admin", HTTPClient: server.Client()}
+	var result map[string]interface{}
+	if err := client.DoRequestWithResponse(context.Background(), http.MethodGet, "/limits", nil, &result); err != nil {
+		t.Fatal(err)
+	}
+	items := result["items"].([]interface{})
+	item := items[0].(map[string]interface{})
+	if got, err := exactInt64FromAPI(item["limit"]); err != nil || got != 9007199254740993 {
+		t.Fatalf("nested limit = %#v, %v", item["limit"], err)
+	}
+	if got, err := float64FromAPI(item["cost"]); err != nil || got != 12.5 {
+		t.Fatalf("cost = %#v", item["cost"])
+	}
+	if got, err := exactInt64FromAPI(result["maximum"]); err != nil || got != math.MaxInt64 {
+		t.Fatalf("maximum = %#v, %v", result["maximum"], err)
+	}
+}
+
+func TestClientRequestPreservesInt64(t *testing.T) {
+	t.Parallel()
+
+	observed := make(chan map[string]interface{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var body map[string]interface{}
+		decoder := json.NewDecoder(request.Body)
+		decoder.UseNumber()
+		if err := decoder.Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		observed <- body
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	client := &Client{APIBase: server.URL, APIKey: "admin", HTTPClient: server.Client()}
+	request := map[string]interface{}{
+		"minimum": math.MinInt64,
+		"maximum": math.MaxInt64,
+		"nested":  map[string]int64{"above_safe_float": 9007199254740993},
+	}
+	if err := client.DoRequestWithResponse(context.Background(), http.MethodPost, "/limits", request, nil); err != nil {
+		t.Fatal(err)
+	}
+	body := <-observed
+	for field, want := range map[string]string{"minimum": "-9223372036854775808", "maximum": "9223372036854775807"} {
+		if got, ok := body[field].(json.Number); !ok || got.String() != want {
+			t.Fatalf("%s = %#v, want %s", field, body[field], want)
+		}
+	}
+	nested := body["nested"].(map[string]interface{})
+	if got, ok := nested["above_safe_float"].(json.Number); !ok || got.String() != "9007199254740993" {
+		t.Fatalf("nested integer = %#v", nested["above_safe_float"])
+	}
+}
 
 func TestClientSensitiveEchoResponsesAreOmitted(t *testing.T) {
 	t.Parallel()

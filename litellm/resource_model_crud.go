@@ -1,7 +1,6 @@
 package litellm
 
 import (
-	"encoding/json"
 	"fmt"
 	"log"
 	"strconv"
@@ -173,7 +172,7 @@ func createOrUpdateModel(d *schema.ResourceData, m interface{}, isUpdate bool) e
 				trimmedValue := strings.TrimSpace(strValue)
 				if strings.HasPrefix(trimmedValue, "[") || strings.HasPrefix(trimmedValue, "{") {
 					var parsedValue interface{}
-					if err := json.Unmarshal([]byte(strValue), &parsedValue); err == nil {
+					if err := decodeJSONUseNumber([]byte(strValue), &parsedValue); err == nil {
 						// Successfully parsed JSON
 						if key == "additional_drop_params" {
 							// Handle drop params specially

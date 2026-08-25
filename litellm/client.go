@@ -305,7 +305,7 @@ func (c *Client) sendRequest(method, path string, body interface{}) (map[string]
 	}
 
 	var result map[string]interface{}
-	if err := json.Unmarshal(bodyBytes, &result); err != nil {
+	if err := decodeJSONUseNumber(bodyBytes, &result); err != nil {
 		if method == "POST" && (len(bodyBytes) == 0 || string(bodyBytes) == "null") {
 			return make(map[string]interface{}), nil
 		}

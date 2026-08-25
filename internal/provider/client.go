@@ -157,7 +157,7 @@ func (c *Client) doRequestWithResponse(ctx context.Context, method, requestPath 
 	if result == nil || len(bodyBytes) == 0 || string(bodyBytes) == "null" {
 		return true, nil
 	}
-	if err := json.Unmarshal(bodyBytes, result); err != nil {
+	if err := decodeJSONUseNumber(bodyBytes, result); err != nil {
 		return true, &safeResponseError{statusCode: response.StatusCode, requestID: requestID, kind: "failed to decode LiteLLM response as JSON", identity: safeErrorIdentity(err)}
 	}
 	return true, nil
