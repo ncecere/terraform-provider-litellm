@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -23,7 +22,7 @@ type AccessGroupDataSource struct {
 type AccessGroupDataSourceModel struct {
 	ID          types.String `tfsdk:"id"`
 	AccessGroup types.String `tfsdk:"access_group"`
-	ModelNames  types.List   `tfsdk:"model_names"`
+	ModelNames  types.Set    `tfsdk:"model_names"`
 }
 
 func (d *AccessGroupDataSource) Metadata(ctx context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -42,8 +41,8 @@ func (d *AccessGroupDataSource) Schema(ctx context.Context, req datasource.Schem
 				Description: "The access group name to look up.",
 				Required:    true,
 			},
-			"model_names": schema.ListAttribute{
-				Description: "List of model names in this access group.",
+			"model_names": schema.SetAttribute{
+				Description: "Set of model names in this access group. Order is ignored.",
 				Computed:    true,
 				ElementType: types.StringType,
 			},
@@ -88,15 +87,13 @@ func (d *AccessGroupDataSource) Read(ctx context.Context, req datasource.ReadReq
 	// Populate the data model
 	data.ID = types.StringValue(accessGroup)
 
-	// Handle model_names list
-	if modelNames, ok := result["model_names"].([]interface{}); ok {
-		modelsList := make([]attr.Value, len(modelNames))
-		for i, m := range modelNames {
-			if str, ok := m.(string); ok {
-				modelsList[i] = types.StringValue(str)
-			}
+	if rawModelNames, ok := result["model_names"]; ok {
+		modelNames, err := stringSetFromAPI(ctx, rawModelNames)
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid API Response", fmt.Sprintf("Unable to decode model_names: %s", err))
+			return
 		}
-		data.ModelNames, _ = types.ListValue(types.StringType, modelsList)
+		data.ModelNames = modelNames
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)

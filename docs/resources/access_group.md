@@ -17,7 +17,7 @@ resource "litellm_access_group" "example" {
 }
 ```
 
-~> **Important:** `model_names` must reference models that actually exist in LiteLLM. If you reference non-existent models, the access group will be created but won't function correctly. Use resource references (as shown above) to ensure proper dependency ordering and that models are created before the access group.
+~> **Important:** `model_names` must contain at least one model that exists in LiteLLM. LiteLLM rejects unknown model names. Use resource references (as shown above) to ensure dependency ordering and that models are created before the access group.
 
 ### Multiple Models
 
@@ -48,13 +48,21 @@ resource "litellm_access_group" "all_models" {
 The following arguments are supported:
 
 - `access_group` - (Required, ForceNew) The name of the access group. Changing this value forces creation of a new resource.
-- `model_names` - (Required) A list of model names to include in the access group. Each model must exist in LiteLLM.
+- `model_names` - (Required) A non-empty set of model names to include in the access group. Each model must exist in LiteLLM. Order and duplicate values are ignored; existing list expressions remain valid and are converted to set semantics automatically.
 
 ## Attribute Reference
 
 In addition to the arguments above, the following attributes are exported:
 
 - `id` - The internal resource identifier.
+
+## Compatibility
+
+Provider state written before this change stored `model_names` as an ordered list. The provider migrates that state to an unordered set in place; the LiteLLM access group is not recreated. HCL such as `model_names = ["model-a", "model-b"]` remains valid, although consumers must now treat the exported value as a set (use `tolist(...)` only when a list is required).
+
+## Deployment IDs
+
+LiteLLM v1.98 accepts `model_ids` on create and update, but its access-group info and list responses return only deduplicated `model_names`. A deployment-ID selection therefore cannot be read back exactly. Updating the read-back names would also broaden membership to every deployment sharing those names. The provider intentionally defers `model_ids` until LiteLLM exposes stable deployment-ID membership through read endpoints.
 
 ## Import
 

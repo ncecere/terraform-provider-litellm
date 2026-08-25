@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -27,7 +26,7 @@ type AccessGroupsListDataSourceModel struct {
 
 type AccessGroupListItemModel struct {
 	AccessGroup types.String `tfsdk:"access_group"`
-	ModelNames  types.List   `tfsdk:"model_names"`
+	ModelNames  types.Set    `tfsdk:"model_names"`
 }
 
 func (d *AccessGroupsListDataSource) Metadata(ctx context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -51,8 +50,8 @@ func (d *AccessGroupsListDataSource) Schema(ctx context.Context, req datasource.
 							Description: "The access group name.",
 							Computed:    true,
 						},
-						"model_names": schema.ListAttribute{
-							Description: "List of model names in this access group.",
+						"model_names": schema.SetAttribute{
+							Description: "Set of model names in this access group. Order is ignored.",
 							Computed:    true,
 							ElementType: types.StringType,
 						},
@@ -120,16 +119,12 @@ func (d *AccessGroupsListDataSource) Read(ctx context.Context, req datasource.Re
 			item.AccessGroup = types.StringValue(accessGroup)
 		}
 
-		var modelsList []attr.Value
-		if modelNames, ok := groupMap["model_names"].([]interface{}); ok {
-			modelsList = make([]attr.Value, 0, len(modelNames))
-			for _, m := range modelNames {
-				if str, ok := m.(string); ok {
-					modelsList = append(modelsList, types.StringValue(str))
-				}
-			}
+		modelNames, err := stringSetFromAPI(ctx, groupMap["model_names"])
+		if err != nil {
+			resp.Diagnostics.AddError("Invalid API Response", fmt.Sprintf("Unable to decode model_names for access group %q: %s", item.AccessGroup.ValueString(), err))
+			return
 		}
-		item.ModelNames, _ = types.ListValue(types.StringType, modelsList)
+		item.ModelNames = modelNames
 
 		accessGroups = append(accessGroups, item)
 	}

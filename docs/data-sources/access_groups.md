@@ -33,4 +33,4 @@ This data source has no required arguments.
 * `id` - Placeholder identifier.
 * `access_groups` - List of access group objects, each containing:
   * `access_group` - The access group name.
-  * `model_names` - List of model names in this access group.
+  * `model_names` - Unordered set of model names in this access group. LiteLLM does not return deployment-level `model_ids` from this endpoint.

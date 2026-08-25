@@ -16,7 +16,7 @@ output "models_in_group" {
 # Create team with same model access
 resource "litellm_team" "premium_team" {
   team_alias = "premium-users"
-  models     = data.litellm_access_group.existing.model_names
+  models     = sort(tolist(data.litellm_access_group.existing.model_names))
 }
 ```
 
@@ -27,4 +27,4 @@ resource "litellm_team" "premium_team" {
 ## Attribute Reference
 
 * `id` - The unique identifier of the access group.
-* `model_names` - List of model names included in this access group.
+* `model_names` - Unordered set of model names included in this access group. LiteLLM's read endpoint does not expose deployment-level `model_ids`.

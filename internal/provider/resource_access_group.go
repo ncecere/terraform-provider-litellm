@@ -2,19 +2,25 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
 
-	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 )
 
 var _ resource.Resource = &AccessGroupResource{}
 var _ resource.ResourceWithImportState = &AccessGroupResource{}
+var _ resource.ResourceWithUpgradeState = &AccessGroupResource{}
 
 func NewAccessGroupResource() resource.Resource {
 	return &AccessGroupResource{}
@@ -27,7 +33,7 @@ type AccessGroupResource struct {
 type AccessGroupResourceModel struct {
 	ID          types.String `tfsdk:"id"`
 	AccessGroup types.String `tfsdk:"access_group"`
-	ModelNames  types.List   `tfsdk:"model_names"`
+	ModelNames  types.Set    `tfsdk:"model_names"`
 }
 
 func (r *AccessGroupResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -37,6 +43,7 @@ func (r *AccessGroupResource) Metadata(ctx context.Context, req resource.Metadat
 func (r *AccessGroupResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Description: "Manages a LiteLLM access group. Access groups allow you to group models together for access control on keys and teams.",
+		Version:     1,
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Description: "The unique identifier for this access group (same as access_group name).",
@@ -52,10 +59,14 @@ func (r *AccessGroupResource) Schema(ctx context.Context, req resource.SchemaReq
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
-			"model_names": schema.ListAttribute{
-				Description: "List of model names (model_name from litellm_model) to include in this access group.",
+			"model_names": schema.SetAttribute{
+				Description: "Non-empty set of model names (model_name from litellm_model) to include in this access group. Order and duplicate values are ignored.",
 				Required:    true,
 				ElementType: types.StringType,
+				Validators: []validator.Set{
+					setvalidator.SizeAtLeast(1),
+					setvalidator.ValueStringsAre(stringvalidator.LengthAtLeast(1)),
+				},
 			},
 		},
 	}
@@ -86,8 +97,11 @@ func (r *AccessGroupResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 
-	var modelNames []string
-	data.ModelNames.ElementsAs(ctx, &modelNames, false)
+	modelNames, err := accessGroupModelNames(ctx, data.ModelNames)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Model Names", err.Error())
+		return
+	}
 
 	createReq := map[string]interface{}{
 		"access_group": data.AccessGroup.ValueString(),
@@ -148,8 +162,11 @@ func (r *AccessGroupResource) Update(ctx context.Context, req resource.UpdateReq
 	data.ID = state.ID
 	data.AccessGroup = state.AccessGroup
 
-	var modelNames []string
-	data.ModelNames.ElementsAs(ctx, &modelNames, false)
+	modelNames, err := accessGroupModelNames(ctx, data.ModelNames)
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Model Names", err.Error())
+		return
+	}
 
 	updateReq := map[string]interface{}{
 		"model_names": modelNames,
@@ -192,6 +209,74 @@ func (r *AccessGroupResource) ImportState(ctx context.Context, req resource.Impo
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("access_group"), req.ID)...)
 }
 
+// UpgradeState migrates v0's ordered model_names list to v1's set. Terraform's
+// JSON representation for both collections is an array, so the migration keeps
+// every other attribute unchanged while sorting and removing duplicate names.
+// Empty legacy state is preserved so an imported or stale object can still be
+// refreshed; the v1 validator applies only to configuration.
+func (r *AccessGroupResource) UpgradeState(ctx context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		0: {
+			PriorSchema: nil,
+			StateUpgrader: func(ctx context.Context, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse) {
+				if req.RawState == nil {
+					resp.Diagnostics.AddError("Unable to Upgrade Access Group State", "The prior raw state is unavailable.")
+					return
+				}
+
+				var priorState map[string]json.RawMessage
+				if err := json.Unmarshal(req.RawState.JSON, &priorState); err != nil {
+					resp.Diagnostics.AddError("Unable to Upgrade Access Group State", fmt.Sprintf("Failed to decode prior state: %s", err))
+					return
+				}
+
+				if rawModelNames, ok := priorState["model_names"]; ok && string(rawModelNames) != "null" {
+					var modelNames []string
+					if err := json.Unmarshal(rawModelNames, &modelNames); err != nil {
+						resp.Diagnostics.AddError("Unable to Upgrade Access Group State", fmt.Sprintf("Failed to decode prior model_names: %s", err))
+						return
+					}
+					modelNames = sortedUniqueStrings(modelNames)
+					priorState["model_names"], _ = json.Marshal(modelNames)
+				}
+
+				upgradedJSON, err := json.Marshal(priorState)
+				if err != nil {
+					resp.Diagnostics.AddError("Unable to Upgrade Access Group State", fmt.Sprintf("Failed to encode upgraded state: %s", err))
+					return
+				}
+				resp.DynamicValue = &tfprotov6.DynamicValue{JSON: upgradedJSON}
+			},
+		},
+	}
+}
+
+func accessGroupModelNames(ctx context.Context, modelNames types.Set) ([]string, error) {
+	var names []string
+	if diagnostics := modelNames.ElementsAs(ctx, &names, false); diagnostics.HasError() {
+		return nil, fmt.Errorf("failed to read model_names: %v", diagnostics.Errors())
+	}
+	return sortedUniqueStrings(names), nil
+}
+
+func sortedUniqueStrings(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+
+	result := append([]string(nil), values...)
+	sort.Strings(result)
+	writeIndex := 1
+	for readIndex := 1; readIndex < len(result); readIndex++ {
+		if result[readIndex] == result[writeIndex-1] {
+			continue
+		}
+		result[writeIndex] = result[readIndex]
+		writeIndex++
+	}
+	return result[:writeIndex]
+}
+
 func (r *AccessGroupResource) readAccessGroup(ctx context.Context, data *AccessGroupResourceModel) error {
 	accessGroup := data.AccessGroup.ValueString()
 	if accessGroup == "" {
@@ -211,15 +296,12 @@ func (r *AccessGroupResource) readAccessGroup(ctx context.Context, data *AccessG
 		data.ID = types.StringValue(ag)
 	}
 
-	// Handle model_names list
-	if modelNames, ok := result["model_names"].([]interface{}); ok {
-		modelsList := make([]attr.Value, len(modelNames))
-		for i, m := range modelNames {
-			if str, ok := m.(string); ok {
-				modelsList[i] = types.StringValue(str)
-			}
+	if rawModelNames, ok := result["model_names"]; ok {
+		modelNames, err := stringSetFromAPI(ctx, rawModelNames)
+		if err != nil {
+			return fmt.Errorf("invalid model_names response: %w", err)
 		}
-		data.ModelNames, _ = types.ListValue(types.StringType, modelsList)
+		data.ModelNames = modelNames
 	}
 
 	return nil
