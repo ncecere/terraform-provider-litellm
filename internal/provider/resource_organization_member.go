@@ -21,6 +21,32 @@ import (
 
 var _ resource.Resource = &OrganizationMemberResource{}
 var _ resource.ResourceWithImportState = &OrganizationMemberResource{}
+var _ planmodifier.Float64 = organizationMemberBudgetRemovalModifier{}
+
+// organizationMemberBudgetRemovalModifier replaces only the unsupported
+// known-value removal transition. Null or unknown prior values (including
+// freshly imported state) and resource creation remain compatible.
+type organizationMemberBudgetRemovalModifier struct{}
+
+func (organizationMemberBudgetRemovalModifier) Description(context.Context) string {
+	return "Replaces the membership when a previously known max budget is removed from configuration."
+}
+
+func (m organizationMemberBudgetRemovalModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (organizationMemberBudgetRemovalModifier) PlanModifyFloat64(_ context.Context, req planmodifier.Float64Request, resp *planmodifier.Float64Response) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.ConfigValue.IsUnknown() || req.PlanValue.IsUnknown() {
+		return
+	}
+	if req.ConfigValue.IsNull() && req.PlanValue.IsNull() {
+		resp.RequiresReplace = true
+	}
+}
 
 var organizationMemberRoles = []string{
 	"org_admin",
@@ -121,8 +147,11 @@ func (r *OrganizationMemberResource) Schema(ctx context.Context, req resource.Sc
 				},
 			},
 			"max_budget_in_organization": schema.Float64Attribute{
-				Description: "Maximum spend for this user within the organization. LiteLLM v1.98.0 can set or change this value but cannot clear it in place; removing a previously configured value fails safely and requires replacement of the membership.",
+				Description: "Maximum spend for this user within the organization. LiteLLM v1.98.0 can set or change this value but cannot clear it in place; removing a previously configured value replaces the membership.",
 				Optional:    true,
+				PlanModifiers: []planmodifier.Float64{
+					organizationMemberBudgetRemovalModifier{},
+				},
 			},
 		},
 	}
@@ -248,10 +277,6 @@ func applyOrganizationMemberResponse(data *OrganizationMemberResourceModel, memb
 	if member.UserRole == nil || !isOrganizationMemberRole(*member.UserRole) {
 		return fmt.Errorf("membership has missing or unsupported user_role")
 	}
-	if len(member.LiteLLMBudgetTable) == 0 {
-		return fmt.Errorf("membership is missing litellm_budget_table")
-	}
-
 	data.UserID = types.StringValue(member.UserID)
 	data.Role = types.StringValue(*member.UserRole)
 	data.ID = types.StringValue(fmt.Sprintf("%s:%s", data.OrganizationID.ValueString(), member.UserID))
@@ -259,11 +284,12 @@ func applyOrganizationMemberResponse(data *OrganizationMemberResourceModel, memb
 		data.UserEmail = types.StringValue(*member.UserEmail)
 	}
 
-	if string(member.LiteLLMBudgetTable) == "null" {
-		if member.BudgetID != nil && *member.BudgetID != "" {
-			return fmt.Errorf("membership budget_id %q has a null litellm_budget_table", *member.BudgetID)
-		}
-		data.MaxBudgetInOrganization = types.Float64Null()
+	// Exact LiteLLM v1.98 organization-admin responses can prove membership
+	// through /organization/info while omitting or returning null for this
+	// relation, even when budget_id is set. Preserve the value already known
+	// from configuration, state, or a mutation response in that case. A loaded
+	// nested object remains authoritative when LiteLLM actually returns it.
+	if len(member.LiteLLMBudgetTable) == 0 || string(member.LiteLLMBudgetTable) == "null" {
 		return nil
 	}
 	var budget organizationMemberBudgetAPIModel
@@ -349,41 +375,6 @@ func (r *OrganizationMemberResource) doOrganizationMemberMutation(ctx context.Co
 	return true, json.RawMessage(body), nil
 }
 
-// hydrateOrganizationMemberBudget handles a v1.98.0 compatibility gap:
-// /organization/info declares the nested budget in its response model, but its
-// Prisma include only loads each member's user relation. When a membership has
-// a budget_id and the relation is consequently null or omitted, /budget/info
-// is the authoritative read-only fallback for the same budget row.
-func (r *OrganizationMemberResource) hydrateOrganizationMemberBudget(ctx context.Context, member *organizationMemberAPIModel) error {
-	if len(member.LiteLLMBudgetTable) > 0 && string(member.LiteLLMBudgetTable) != "null" {
-		return nil
-	}
-	if member.BudgetID == nil || *member.BudgetID == "" {
-		if len(member.LiteLLMBudgetTable) == 0 {
-			return fmt.Errorf("membership is missing litellm_budget_table")
-		}
-		return nil
-	}
-
-	var budgets []json.RawMessage
-	request := map[string]interface{}{"budgets": []string{*member.BudgetID}}
-	if err := r.client.DoRequestWithResponse(ctx, http.MethodPost, "/budget/info", request, &budgets); err != nil {
-		return fmt.Errorf("unable to read membership budget_id %q: %w", *member.BudgetID, err)
-	}
-	if len(budgets) != 1 {
-		return fmt.Errorf("budget info response for budget_id %q must contain exactly one budget", *member.BudgetID)
-	}
-	var budget organizationMemberBudgetAPIModel
-	if err := json.Unmarshal(budgets[0], &budget); err != nil {
-		return fmt.Errorf("invalid budget info response for budget_id %q: %w", *member.BudgetID, err)
-	}
-	if budget.BudgetID == nil || *budget.BudgetID != *member.BudgetID {
-		return fmt.Errorf("budget info response does not match membership budget_id %q", *member.BudgetID)
-	}
-	member.LiteLLMBudgetTable = budgets[0]
-	return nil
-}
-
 func (r *OrganizationMemberResource) readOrganizationMember(ctx context.Context, data *OrganizationMemberResourceModel) (bool, error) {
 	userID, userEmail, err := organizationMemberIdentity(data)
 	if err != nil {
@@ -421,9 +412,6 @@ func (r *OrganizationMemberResource) readOrganizationMember(ctx context.Context,
 		}
 		if !matchOrganizationMember(member.UserID, memberEmail, userID, userEmail) {
 			continue
-		}
-		if err := r.hydrateOrganizationMemberBudget(ctx, &member); err != nil {
-			return false, err
 		}
 		if err := applyOrganizationMemberResponse(data, member); err != nil {
 			return false, err

@@ -9,10 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	resourceschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
@@ -46,6 +48,26 @@ func organizationMemberTestPlan(t *testing.T, schema resourceschema.Schema, data
 
 func organizationMemberTestClient(server *httptest.Server) *Client {
 	return &Client{APIBase: server.URL, APIKey: "admin", HTTPClient: server.Client()}
+}
+
+func organizationMemberProtocolDynamicValue(t *testing.T, schemaType tftypes.Type, value tftypes.Value) *tfprotov6.DynamicValue {
+	t.Helper()
+	dynamic, err := tfprotov6.NewDynamicValue(schemaType, value)
+	if err != nil {
+		t.Fatalf("build protocol dynamic value: %v", err)
+	}
+	return &dynamic
+}
+
+func organizationMemberProtocolObject(schemaType tftypes.Type, id, budget interface{}) tftypes.Value {
+	return tftypes.NewValue(schemaType, map[string]tftypes.Value{
+		"id":                         tftypes.NewValue(tftypes.String, id),
+		"organization_id":            tftypes.NewValue(tftypes.String, "org-1"),
+		"user_id":                    tftypes.NewValue(tftypes.String, "user-1"),
+		"user_email":                 tftypes.NewValue(tftypes.String, nil),
+		"role":                       tftypes.NewValue(tftypes.String, "internal_user"),
+		"max_budget_in_organization": tftypes.NewValue(tftypes.Number, budget),
+	})
 }
 
 func organizationMemberJSON(organizationID, userID, email, role, budgetID string, maxBudget *float64) map[string]interface{} {
@@ -85,6 +107,79 @@ func TestOrganizationMemberRolesMatchV198Exactly(t *testing.T) {
 			t.Errorf("did not expect %q to be accepted", role)
 		}
 	}
+}
+
+func TestOrganizationMemberBudgetRemovalPlansReplacementThroughProtocol(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	schema := organizationMemberTestSchema(t)
+	schemaType := schema.Type().TerraformType(ctx)
+	server := providerserver.NewProtocol6(New("test")())()
+	if _, err := server.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{}); err != nil {
+		t.Fatalf("get provider schema: %v", err)
+	}
+
+	tests := []struct {
+		name           string
+		stateBudget    interface{}
+		configBudget   interface{}
+		proposedBudget interface{}
+		wantReplace    bool
+	}{
+		{name: "known configured value removed", stateBudget: float64(50), configBudget: nil, proposedBudget: nil, wantReplace: true},
+		{name: "known value changed", stateBudget: float64(50), configBudget: float64(75), proposedBudget: float64(75)},
+		{name: "known value unchanged", stateBudget: float64(50), configBudget: float64(50), proposedBudget: float64(50)},
+		{name: "import-compatible null remains null", stateBudget: nil, configBudget: nil, proposedBudget: nil},
+		{name: "unknown prior remains compatible", stateBudget: tftypes.UnknownValue, configBudget: nil, proposedBudget: nil},
+		{name: "unknown configuration remains compatible", stateBudget: float64(50), configBudget: tftypes.UnknownValue, proposedBudget: tftypes.UnknownValue},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := organizationMemberProtocolObject(schemaType, nil, test.configBudget)
+			prior := organizationMemberProtocolObject(schemaType, "org-1:user-1", test.stateBudget)
+			proposed := organizationMemberProtocolObject(schemaType, "org-1:user-1", test.proposedBudget)
+			response, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+				TypeName:         "litellm_organization_member",
+				Config:           organizationMemberProtocolDynamicValue(t, schemaType, config),
+				PriorState:       organizationMemberProtocolDynamicValue(t, schemaType, prior),
+				ProposedNewState: organizationMemberProtocolDynamicValue(t, schemaType, proposed),
+			})
+			if err != nil {
+				t.Fatalf("plan resource change: %v", err)
+			}
+			if len(response.Diagnostics) != 0 {
+				t.Fatalf("planning diagnostics: %#v", response.Diagnostics)
+			}
+			if got := len(response.RequiresReplace) > 0; got != test.wantReplace {
+				t.Fatalf("RequiresReplace=%v, want replacement %t", response.RequiresReplace, test.wantReplace)
+			}
+			if test.wantReplace {
+				wantPath := tftypes.NewAttributePath().WithAttributeName("max_budget_in_organization")
+				if len(response.RequiresReplace) != 1 || !response.RequiresReplace[0].Equal(wantPath) {
+					t.Fatalf("replacement paths=%v, want %s", response.RequiresReplace, wantPath)
+				}
+			}
+		})
+	}
+
+	t.Run("ordinary create does not replace", func(t *testing.T) {
+		config := organizationMemberProtocolObject(schemaType, nil, float64(50))
+		proposed := organizationMemberProtocolObject(schemaType, tftypes.UnknownValue, float64(50))
+		nullPrior := tftypes.NewValue(schemaType, nil)
+		response, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName:         "litellm_organization_member",
+			Config:           organizationMemberProtocolDynamicValue(t, schemaType, config),
+			PriorState:       organizationMemberProtocolDynamicValue(t, schemaType, nullPrior),
+			ProposedNewState: organizationMemberProtocolDynamicValue(t, schemaType, proposed),
+		})
+		if err != nil {
+			t.Fatalf("plan create: %v", err)
+		}
+		if len(response.Diagnostics) != 0 || len(response.RequiresReplace) != 0 {
+			t.Fatalf("create diagnostics=%#v replacement=%v", response.Diagnostics, response.RequiresReplace)
+		}
+	})
 }
 
 func TestOrganizationMemberMutationPayloads(t *testing.T) {
@@ -203,7 +298,7 @@ func TestApplyOrganizationMemberResponseUsesAuthoritativeRoleAndNestedBudget(t *
 	}
 }
 
-func TestApplyOrganizationMemberResponseRejectsMalformedContracts(t *testing.T) {
+func TestApplyOrganizationMemberResponseRejectsMalformedLoadedContracts(t *testing.T) {
 	t.Parallel()
 
 	role := "internal_user"
@@ -214,12 +309,6 @@ func TestApplyOrganizationMemberResponseRejectsMalformedContracts(t *testing.T) 
 		},
 		"unsupported user_role": {
 			UserID: "user-1", OrganizationID: "org-1", UserRole: stringPointer("proxy_admin"), LiteLLMBudgetTable: json.RawMessage(`null`),
-		},
-		"missing nested budget": {
-			UserID: "user-1", OrganizationID: "org-1", UserRole: &role,
-		},
-		"null nested budget with budget id": {
-			UserID: "user-1", OrganizationID: "org-1", UserRole: &role, BudgetID: &budgetID, LiteLLMBudgetTable: json.RawMessage(`null`),
 		},
 		"mismatched nested budget id": {
 			UserID: "user-1", OrganizationID: "org-1", UserRole: &role, BudgetID: &budgetID, LiteLLMBudgetTable: json.RawMessage(`{"budget_id":"other","max_budget":5}`),
@@ -241,15 +330,34 @@ func TestApplyOrganizationMemberResponseRejectsMalformedContracts(t *testing.T) 
 			}
 		})
 	}
+}
 
-	data := OrganizationMemberResourceModel{OrganizationID: types.StringValue("org-1")}
-	if err := applyOrganizationMemberResponse(&data, organizationMemberAPIModel{
-		UserID: "user-1", OrganizationID: "org-1", UserRole: &role, LiteLLMBudgetTable: json.RawMessage(`null`),
-	}); err != nil {
-		t.Fatalf("explicit null budget without budget_id should be valid: %v", err)
-	}
-	if !data.MaxBudgetInOrganization.IsNull() {
-		t.Fatalf("null nested budget = %v, want Terraform null", data.MaxBudgetInOrganization)
+func TestApplyOrganizationMemberResponsePreservesBudgetWhenNestedRelationIsUnavailable(t *testing.T) {
+	t.Parallel()
+
+	role := "internal_user"
+	budgetID := "budget-1"
+	for name, nested := range map[string]json.RawMessage{
+		"omitted": nil,
+		"null":    json.RawMessage(`null`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data := OrganizationMemberResourceModel{
+				OrganizationID:          types.StringValue("org-1"),
+				MaxBudgetInOrganization: types.Float64Value(37),
+			}
+			err := applyOrganizationMemberResponse(&data, organizationMemberAPIModel{
+				UserID: "user-1", OrganizationID: "org-1", UserRole: &role,
+				BudgetID: &budgetID, LiteLLMBudgetTable: nested,
+			})
+			if err != nil {
+				t.Fatalf("unavailable nested relation: %v", err)
+			}
+			if data.MaxBudgetInOrganization.IsNull() || data.MaxBudgetInOrganization.ValueFloat64() != 37 {
+				t.Fatalf("preserved budget = %v, want 37", data.MaxBudgetInOrganization)
+			}
+		})
 	}
 }
 
@@ -281,7 +389,7 @@ func TestDecodeOrganizationMemberAddResponseValidatesEnvelopeIdentityAndMembersh
 		json.RawMessage(`{"organization_id":"org-2","updated_users":[],"updated_organization_memberships":[]}`),
 		json.RawMessage(`{"organization_id":"org-1","updated_users":[{"user_id":"other","user_email":"user@example.com"}],"updated_organization_memberships":[{"organization_id":"org-1","user_id":"resolved-user","user_role":"internal_user","litellm_budget_table":null}]}`),
 		json.RawMessage(`{"organization_id":"org-1","updated_users":[{"user_id":"resolved-user","user_email":"other@example.com"}],"updated_organization_memberships":[{"organization_id":"org-1","user_id":"resolved-user","user_role":"internal_user","litellm_budget_table":null}]}`),
-		json.RawMessage(`{"organization_id":"org-1","updated_users":[{"user_id":"resolved-user","user_email":"user@example.com"}],"updated_organization_memberships":[{"organization_id":"org-1","user_id":"resolved-user","user_role":"internal_user"}]}`),
+		json.RawMessage(`{"organization_id":"org-1","updated_users":[{"user_id":"resolved-user","user_email":"user@example.com"}],"updated_organization_memberships":[{"organization_id":"org-1","user_id":"resolved-user","litellm_budget_table":null}]}`),
 	}
 	for index, raw := range malformed {
 		if _, err := decodeOrganizationMemberAddResponse(raw, &data); err == nil {
@@ -290,65 +398,79 @@ func TestDecodeOrganizationMemberAddResponseValidatesEnvelopeIdentityAndMembersh
 	}
 }
 
-func TestReadOrganizationMemberUsesBudgetFallbackAndEscapedIdentity(t *testing.T) {
+func TestOrganizationAdminReadUsesPrimaryMembershipProofWithoutBudgetInfo(t *testing.T) {
 	t.Parallel()
 
 	const organizationID = "org/group #1&ops"
-	var budgetRequest map[string]interface{}
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		writer.Header().Set("Content-Type", "application/json")
-		switch {
-		case request.Method == http.MethodGet && request.URL.Path == "/organization/info":
-			if got := request.URL.Query().Get("organization_id"); got != organizationID {
-				t.Errorf("organization query = %q, want %q", got, organizationID)
-			}
-			_ = json.NewEncoder(writer).Encode(map[string]interface{}{
-				"organization_id": organizationID,
-				"members": []interface{}{
-					map[string]interface{}{
+	for name, auxiliaryStatus := range map[string]int{
+		"org-admin authorization denial": http.StatusForbidden,
+		"auxiliary not found":            http.StatusNotFound,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			budgetInfoCalls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				writer.Header().Set("Content-Type", "application/json")
+				switch {
+				case request.Method == http.MethodGet && request.URL.Path == "/organization/info":
+					if got := request.URL.Query().Get("organization_id"); got != organizationID {
+						t.Errorf("organization query = %q, want %q", got, organizationID)
+					}
+					_ = json.NewEncoder(writer).Encode(map[string]interface{}{
 						"organization_id": organizationID,
-						"user_id":         "user-1",
-						"user_email":      "remote@example.com",
-						"user_role":       "org_admin",
-						"budget_id":       "budget-1",
-						// Exact v1.98 can leave this unloaded on organization/info.
-						"litellm_budget_table": nil,
-					},
-				},
-			})
-		case request.Method == http.MethodPost && request.URL.Path == "/budget/info":
-			if err := json.NewDecoder(request.Body).Decode(&budgetRequest); err != nil {
-				t.Errorf("decode budget request: %v", err)
-			}
-			_ = json.NewEncoder(writer).Encode([]interface{}{
-				map[string]interface{}{"budget_id": "budget-1", "max_budget": 88.0},
-			})
-		default:
-			http.NotFound(writer, request)
-		}
-	}))
-	defer server.Close()
+						"members": []interface{}{
+							map[string]interface{}{
+								"organization_id":      organizationID,
+								"user_id":              "user-1",
+								"user_email":           "remote@example.com",
+								"user_role":            "org_admin",
+								"budget_id":            "budget-1",
+								"litellm_budget_table": nil,
+							},
+						},
+					})
+				case request.Method == http.MethodPost && request.URL.Path == "/budget/info":
+					// Forbidden is the valid v1.98 result for org-admin credentials;
+					// a 404 is also never membership evidence. This resource has no
+					// reason to call either auxiliary route.
+					budgetInfoCalls++
+					http.Error(writer, `{"error":"budget info unavailable"}`, auxiliaryStatus)
+				default:
+					http.NotFound(writer, request)
+				}
+			}))
+			defer server.Close()
 
-	memberResource := &OrganizationMemberResource{client: organizationMemberTestClient(server)}
-	data := OrganizationMemberResourceModel{
-		OrganizationID: types.StringValue(organizationID),
-		UserID:         types.StringValue("user-1"),
-		UserEmail:      types.StringValue("configured@example.com"),
-		Role:           types.StringValue("internal_user"),
-	}
-	exists, err := memberResource.readOrganizationMember(context.Background(), &data)
-	if err != nil || !exists {
-		t.Fatalf("readOrganizationMember() exists=%v err=%v", exists, err)
-	}
-	if data.Role.ValueString() != "org_admin" || data.MaxBudgetInOrganization.ValueFloat64() != 88 {
-		t.Fatalf("authoritative read role=%v budget=%v", data.Role, data.MaxBudgetInOrganization)
-	}
-	if data.UserEmail.ValueString() != "configured@example.com" {
-		t.Fatalf("read unexpectedly began managing user email: %v", data.UserEmail)
-	}
-	budgets, ok := budgetRequest["budgets"].([]interface{})
-	if !ok || len(budgets) != 1 || budgets[0] != "budget-1" {
-		t.Fatalf("budget fallback request = %#v", budgetRequest)
+			schema := organizationMemberTestSchema(t)
+			state := organizationMemberTestState(t, schema, OrganizationMemberResourceModel{
+				ID:                      types.StringValue(organizationID + ":user-1"),
+				OrganizationID:          types.StringValue(organizationID),
+				UserID:                  types.StringValue("user-1"),
+				UserEmail:               types.StringValue("configured@example.com"),
+				Role:                    types.StringValue("internal_user"),
+				MaxBudgetInOrganization: types.Float64Value(88),
+			})
+			response := &resource.ReadResponse{State: state}
+			(&OrganizationMemberResource{client: organizationMemberTestClient(server)}).Read(
+				context.Background(), resource.ReadRequest{State: state}, response,
+			)
+			if response.Diagnostics.HasError() || response.State.Raw.IsNull() {
+				t.Fatalf("refresh diagnostics=%v state_null=%t", response.Diagnostics, response.State.Raw.IsNull())
+			}
+			var refreshed OrganizationMemberResourceModel
+			if diagnostics := response.State.Get(context.Background(), &refreshed); diagnostics.HasError() {
+				t.Fatalf("decode refreshed state: %v", diagnostics)
+			}
+			if refreshed.Role.ValueString() != "org_admin" || refreshed.MaxBudgetInOrganization.ValueFloat64() != 88 {
+				t.Fatalf("primary membership read role=%v budget=%v", refreshed.Role, refreshed.MaxBudgetInOrganization)
+			}
+			if refreshed.UserEmail.ValueString() != "configured@example.com" {
+				t.Fatalf("read unexpectedly began managing user email: %v", refreshed.UserEmail)
+			}
+			if budgetInfoCalls != 0 {
+				t.Fatalf("member refresh called unavailable /budget/info %d times", budgetInfoCalls)
+			}
+		})
 	}
 }
 
@@ -468,6 +590,16 @@ func TestOrganizationMemberLifecyclePersistsBudgetThroughFlatUpdate(t *testing.T
 	currentMember := func() map[string]interface{} {
 		return organizationMemberJSON(organizationID, userID, email, role, budgetID, budget)
 	}
+	organizationInfoMember := func() map[string]interface{} {
+		member := currentMember()
+		// Exact v1.98 organization/info proves membership but does not load
+		// litellm_budget_table. The update response above is the last nested
+		// read-back available to an organization admin.
+		if budgetID != "" {
+			member["litellm_budget_table"] = nil
+		}
+		return member
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		calls = append(calls, request.Method+" "+request.URL.Path)
 		writer.Header().Set("Content-Type", "application/json")
@@ -475,7 +607,7 @@ func TestOrganizationMemberLifecyclePersistsBudgetThroughFlatUpdate(t *testing.T
 		case request.Method == http.MethodGet && request.URL.Path == "/organization/info":
 			members := []interface{}{}
 			if memberExists {
-				members = append(members, currentMember())
+				members = append(members, organizationInfoMember())
 			}
 			_ = json.NewEncoder(writer).Encode(map[string]interface{}{"organization_id": organizationID, "members": members})
 		case request.Method == http.MethodPost && request.URL.Path == "/organization/member_add":
@@ -596,8 +728,8 @@ func TestOrganizationMemberLifecyclePersistsBudgetThroughFlatUpdate(t *testing.T
 		t.Fatalf("calls = %q, want %q", got, wantCalls)
 	}
 	for _, call := range calls {
-		if strings.Contains(call, "/user/") {
-			t.Fatalf("organization membership lifecycle made separate user API call: %s", call)
+		if strings.Contains(call, "/user/") || strings.Contains(call, "/budget/") {
+			t.Fatalf("organization membership lifecycle made unsupported auxiliary API call: %s", call)
 		}
 	}
 }
