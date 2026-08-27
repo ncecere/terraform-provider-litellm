@@ -16,7 +16,7 @@
   "provider_golden": {
     "operation_count": 108,
     "path": "internal/contractapi/testdata/provider-operations.golden.json",
-    "sha256": "2e89353fe7ced73a00624b8bcad83676f6daed6ca35837228b938336587c2b10"
+    "sha256": "3dfb52bf13d55539cbe16fcf116a7121f6a747826636bddcbf06531b55ede7f6"
   },
   "provider_operations": [
     {
@@ -468,7 +468,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_key.go",
-          "line": 571
+          "line": 575
         }
       ],
       "method": "POST",
@@ -480,7 +480,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_key.go",
-          "line": 447
+          "line": 451
         }
       ],
       "method": "POST",
@@ -496,7 +496,7 @@
         },
         {
           "file": "internal/provider/resource_key.go",
-          "line": 924
+          "line": 887
         },
         {
           "file": "internal/provider/resource_key_block.go",
@@ -547,7 +547,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_key.go",
-          "line": 447
+          "line": 451
         }
       ],
       "method": "POST",
@@ -571,7 +571,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_key.go",
-          "line": 536
+          "line": 540
         },
         {
           "file": "internal/provider/resource_unified_access_group.go",
@@ -587,7 +587,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_model.go",
-          "line": 781
+          "line": 792
         }
       ],
       "method": "POST",
@@ -607,11 +607,11 @@
         },
         {
           "file": "internal/provider/resource_model.go",
-          "line": 968
+          "line": 1004
         },
         {
           "file": "internal/provider/resource_model.go",
-          "line": 970
+          "line": 1006
         }
       ],
       "method": "GET",
@@ -626,7 +626,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_model.go",
-          "line": 952
+          "line": 988
         }
       ],
       "method": "POST",
@@ -638,7 +638,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_model.go",
-          "line": 952
+          "line": 988
         }
       ],
       "method": "POST",
@@ -650,7 +650,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_model.go",
-          "line": 2061
+          "line": 2095
         }
       ],
       "method": "PATCH",
@@ -1509,7 +1509,7 @@
       "evidence": [
         {
           "file": "internal/provider/resource_agent.go",
-          "line": 406
+          "line": 412
         }
       ],
       "method": "POST",
