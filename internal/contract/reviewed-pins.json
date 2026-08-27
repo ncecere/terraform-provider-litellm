@@ -9,7 +9,7 @@
     },
     "manifest": {
       "path": "internal/contract/manifest.json",
-      "sha256": "c50d87349b5613262c768581886e515f2e0bc2e59109cc952e16413b774c03c9"
+      "sha256": "09549662084c8fa6ea5b3ab9506fcc7ddde78706caf2878fd062545b767b3a7e"
     },
     "openapi": {
       "operation_count": 800,
@@ -20,7 +20,7 @@
     "provider_golden": {
       "operation_count": 108,
       "path": "internal/contractapi/testdata/provider-operations.golden.json",
-      "sha256": "3dfb52bf13d55539cbe16fcf116a7121f6a747826636bddcbf06531b55ede7f6"
+      "sha256": "f369cf5df5932dc9d2c327ec2d744a6f789547ccc3209031f64813614c738ab0"
     },
     "supplemental": {
       "operation_count": 1,
