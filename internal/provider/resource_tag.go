@@ -243,13 +243,13 @@ func (r *TagResource) Create(ctx context.Context, req resource.CreateRequest, re
 		resp.Diagnostics.AddError("Invalid Tag Request", err.Error())
 		return
 	}
-	visible, err := r.tagNameVisibleInList(ctx, data.Name.ValueString())
+	exists, err := r.tagExistsForCreate(ctx, data.Name.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Tag Existence Not Confirmed", fmt.Sprintf("Unable to prove that the tag name is available: %s", err))
 		return
 	}
-	if visible {
-		resp.Diagnostics.AddError("Tag Already Exists", "A stored or historical-spend tag with this name is already visible. Import an existing stored tag or choose a unique name; no create request was made.")
+	if exists {
+		resp.Diagnostics.AddError("Tag Already Exists", "A stored tag with this name already exists. Import it by name or choose a unique name; no create request was made.")
 		return
 	}
 	var result map[string]interface{}
@@ -654,22 +654,49 @@ func (r *TagResource) tagNameVisibleInList(ctx context.Context, tagName string) 
 	if err != nil {
 		return false, err
 	}
+	visible := false
 	for _, item := range items {
 		name, ok := item["name"].(string)
-		if !ok || name == "" {
-			return false, fmt.Errorf("/tag/list returned an item without a nonempty name")
+		matches := name == tagName
+		if !ok || name == "" || (visible && matches) {
+			return false, fmt.Errorf("/tag/list returned an invalid name or listed the requested name more than once")
 		}
-		if name == tagName {
-			return true, nil
-		}
+		visible = visible || matches
 	}
-	return false, nil
+	return visible, nil
 }
 
 func (r *TagResource) fetchTagInfo(ctx context.Context, tagName string) (interface{}, error) {
 	var raw interface{}
 	err := r.client.DoRequestWithResponse(ctx, "POST", "/tag/info", map[string]interface{}{"names": []string{tagName}}, &raw)
 	return raw, err
+}
+
+func (r *TagResource) tagExistsForCreate(ctx context.Context, tagName string) (bool, error) {
+	visible, err := r.tagNameVisibleInList(ctx, tagName)
+	if err != nil || !visible {
+		return false, err
+	}
+
+	// /tag/list includes historical spend. Only /tag/info looks up stored tags.
+	raw, err := r.fetchTagInfo(ctx, tagName)
+	if err != nil {
+		if isTagInfoNameNotFoundError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if envelope, ok := raw.(map[string]interface{}); !ok || len(envelope) != 1 {
+		return false, fmt.Errorf("/tag/info did not return exactly one keyed tag")
+	}
+	object, err := selectTagInfoObject(raw, tagName, true)
+	if err != nil {
+		return false, err
+	}
+	if err := applyTagObjectToResource(ctx, &TagResourceModel{}, object, tagName, false); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func selectTagInfoObject(raw interface{}, tagName string, requireKeyed bool) (map[string]interface{}, error) {

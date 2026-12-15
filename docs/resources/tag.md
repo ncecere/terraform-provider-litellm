@@ -98,9 +98,13 @@ In addition to all arguments above, the following attributes are exported:
 
 * `id` - The identifier of the tag.
 
+## Names in Spend History
+
+LiteLLM can record spend under a name before a stored tag exists. These names appear in `litellm_tags` but cannot be imported. To manage one, configure `litellm_tag` and apply normally. When the name appears in `/tag/list`, the provider checks `/tag/info` for that name alone. It creates the tag only if LiteLLM explicitly reports that name missing. Any other lookup error or ambiguous response stops creation before a write.
+
 ## Import
 
-Tags can be imported using the tag name:
+If a stored tag already exists, even without a budget, the provider will not adopt or overwrite it during creation. Import it by name:
 
 ```shell
 terraform import litellm_tag.example <tag-name>

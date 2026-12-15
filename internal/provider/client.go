@@ -33,6 +33,8 @@ type APIError struct {
 	// versions route ("No versions found for prompt ID ..."), as opposed to a
 	// generic 404 from a different route or an intermediary.
 	promptVersionsNotFound bool
+	// tagInfoNameNotFound confirms absence of the sole name in a /tag/info request.
+	tagInfoNameNotFound bool
 	// modelCredentialEmptyRejected marks LiteLLM 1.104.0's pre-write 400 for
 	// litellm_credential_name = "" on /model/{id}/update.
 	modelCredentialEmptyRejected bool
@@ -346,6 +348,8 @@ func (c *Client) doRequestWithResponseOptions(ctx context.Context, method, reque
 		fallbackNotReady := classifyFallbackNotReadyBody(bodyBytes)
 		enterpriseLicenseRequired := response.StatusCode == http.StatusForbidden && classifyEnterpriseLicenseRequiredBody(bodyBytes)
 		promptVersionsNotFound := response.StatusCode == http.StatusNotFound && classifyPromptVersionsNotFoundBody(bodyBytes)
+		tagInfoNameNotFound := !truncated && method == http.MethodPost && requestPath == "/tag/info" &&
+			classifyTagInfoNameNotFound(response.StatusCode, body, bodyBytes)
 		modelCredentialEmptyRejected := response.StatusCode == http.StatusBadRequest && classifyModelCredentialEmptyRejectedBody(bodyBytes)
 		detail, detailOmitted := "", true
 		if !truncated && (response.StatusCode < http.StatusMultipleChoices || response.StatusCode >= http.StatusBadRequest) {
@@ -361,6 +365,7 @@ func (c *Client) doRequestWithResponseOptions(ctx context.Context, method, reque
 			fallbackNotReady:             fallbackNotReady,
 			enterpriseLicenseRequired:    enterpriseLicenseRequired,
 			promptVersionsNotFound:       promptVersionsNotFound,
+			tagInfoNameNotFound:          tagInfoNameNotFound,
 			modelCredentialEmptyRejected: modelCredentialEmptyRejected,
 		}, retryAfter, hasRetryAfter)
 	}
@@ -395,6 +400,11 @@ func IsAPIErrorStatus(err error, statusCode int) bool {
 // absence contract is explicit.
 func IsNotFoundError(err error) bool {
 	return IsAPIErrorStatus(err, http.StatusNotFound)
+}
+
+func isTagInfoNameNotFoundError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.tagInfoNameNotFound
 }
 
 func isFallbackNotReadyError(err error) bool {
