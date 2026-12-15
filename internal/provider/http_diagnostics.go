@@ -457,6 +457,41 @@ func looksLikeSecret(value string) bool {
 	return authorizationPattern.MatchString(value) || apiTokenPattern.MatchString(value)
 }
 
+func classifyTagInfoNameNotFound(status int, request interface{}, body []byte) bool {
+	if status != http.StatusInternalServerError && status != http.StatusNotFound {
+		return false
+	}
+	payload, _ := request.(map[string]interface{})
+	names, _ := payload["names"].([]string)
+	if len(payload) != 1 || len(names) != 1 || names[0] == "" {
+		return false
+	}
+	var response map[string]string
+	if err := decodeJSONUseNumber(body, &response); err != nil || len(response) != 1 {
+		return false
+	}
+
+	// LiteLLM formats the missing names as a Python list. Match repr's quote
+	// choice and escaping for printable names; never guess at other escapes.
+	name := names[0]
+	for _, r := range name {
+		if !unicode.IsPrint(r) || r == unicode.ReplacementChar {
+			return false
+		}
+	}
+	quote := "'"
+	if strings.Contains(name, "'") && !strings.Contains(name, `"`) {
+		quote = `"`
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, quote, `\`+quote).Replace(name)
+	expected := "Tags not found: [" + quote + escaped + quote + "]"
+	if status == http.StatusInternalServerError {
+		// LiteLLM 1.106.4 wraps the original 404 in an HTTP 500.
+		expected = "404: " + expected
+	}
+	return response["detail"] == expected
+}
+
 func classifyFallbackNotReadyBody(body []byte) bool {
 	text := strings.ToLower(string(body))
 	// Preserve only the fallback propagation behavior used by existing resource

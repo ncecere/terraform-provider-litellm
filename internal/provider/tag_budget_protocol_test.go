@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -302,6 +303,208 @@ func TestTagPreviousProviderStateDefaultsToUnmanagedBudgetProtocol(t *testing.T)
 		if !fields[name] {
 			t.Fatalf("legacy omission missing %s: %v", name, sortedTagFieldNames(fields))
 		}
+	}
+}
+
+func applyTagCreateProtocol(t *testing.T, ctx context.Context, server tfprotov6.ProviderServer, schema *tfprotov6.Schema, values map[string]interface{}) (*tfprotov6.DynamicValue, *tfprotov6.ApplyResourceChangeResponse) {
+	t.Helper()
+	const typeName = "litellm_tag"
+	config := accessGroupProtocolDynamicValue(t, schema, organizationProjectProtocolValue(t, schema, values))
+	unknowns := map[string]interface{}{}
+	for _, attribute := range schema.Block.Attributes {
+		if _, configured := values[attribute.Name]; !configured && attribute.Computed {
+			unknowns[attribute.Name] = tftypes.UnknownValue
+		}
+	}
+	proposed := organizationProjectProtocolReplace(t, schema, config, unknowns)
+	nullState := accessGroupProtocolDynamicValue(t, schema, tftypes.NewValue(schema.ValueType(), nil))
+	planned, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: typeName, Config: config, PriorState: nullState, ProposedNewState: proposed})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(planned.Diagnostics) {
+		t.Fatalf("plan: err=%v diagnostics=%v", err, planned.Diagnostics)
+	}
+	applied, err := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: typeName, Config: config, PriorState: nullState, PlannedState: planned.PlannedState, PlannedPrivate: planned.PlannedPrivate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config, applied
+}
+
+type tagCreateProtocolStep struct {
+	route, payload string
+	status         int
+	response       string
+}
+
+func tagCreateProtocolServer(t *testing.T, ctx context.Context, steps []tagCreateProtocolStep) (tfprotov6.ProviderServer, *tfprotov6.Schema) {
+	t.Helper()
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		i := int(calls.Add(1)) - 1
+		if i >= len(steps) {
+			t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+			http.NotFound(w, req)
+			return
+		}
+		step := steps[i]
+		body, err := io.ReadAll(req.Body)
+		if err != nil || req.Method+" "+req.URL.Path != step.route || (string(body) != step.payload && !jsonSemanticallyEqual(string(body), step.payload)) {
+			t.Errorf("step %d: got %s %s %s (err=%v), want %s %s", i, req.Method, req.URL.Path, body, err, step.route, step.payload)
+		}
+		if step.status == 0 {
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(step.status)
+		_, _ = io.WriteString(w, step.response)
+	}))
+	t.Cleanup(func() {
+		server.Close()
+		if calls.Load() != int64(len(steps)) {
+			t.Errorf("got %d requests, want %d", calls.Load(), len(steps))
+		}
+	})
+	protocolServer, schemas := configuredImportProtocolServer(t, ctx, server.URL)
+	return protocolServer, schemas.ResourceSchemas["litellm_tag"]
+}
+
+func TestTagCreateSpendOnlyNameProtocol(t *testing.T) {
+	ctx := context.Background()
+	const typeName = "litellm_tag"
+	const lookup = `{"names":["demo"]}`
+	const stored = `{"demo":{"name":"demo","description":"Example feature budget","models":[],"litellm_budget_table":{"budget_id":"demo-id","max_budget":500,"budget_duration":"30d"}}}`
+	protocolServer, schema := tagCreateProtocolServer(t, ctx, []tagCreateProtocolStep{
+		{"GET /tag/list", "", 200, `[{"name":"other"},{"name":"demo","models":null,"description":"historical"}]`},
+		{"POST /tag/info", lookup, 500, `{"detail":"404: Tags not found: ['demo']"}`},
+		{"POST /tag/new", `{"name":"demo","description":"Example feature budget","max_budget":500,"budget_duration":"30d"}`, 200, `{"tag":{"name":"demo"}}`},
+		{"POST /tag/info", lookup, 200, `{"demo":{"name":"demo","description":"Example feature budget","models":[],"litellm_budget_table":{"budget_id":"demo-id","max_budget":500}}}`},
+		{"POST /budget/update", `{"budget_id":"demo-id","budget_duration":"30d"}`, 200, `{"budget_id":"demo-id"}`},
+		{"POST /tag/info", lookup, 200, stored},
+		{"POST /tag/info", lookup, 200, stored},
+	})
+	values := map[string]interface{}{"name": "demo", "description": "Example feature budget", "max_budget": 500.0, "budget_duration": "30d"}
+	config, applied := applyTagCreateProtocol(t, ctx, protocolServer, schema, values)
+	if accessGroupProtocolDiagnosticsHaveError(applied.Diagnostics) {
+		t.Fatalf("create: %s: %s", applied.Diagnostics[0].Summary, applied.Diagnostics[0].Detail)
+	}
+	attrs := protocolAttributeMap(t, schema, applied.NewState)
+	if protocolString(t, attrs["id"]) != "demo" || protocolString(t, attrs["name"]) != "demo" ||
+		protocolString(t, attrs["budget_id"]) != "demo-id" || protocolInt64(t, attrs["max_budget"]) != 500 || protocolString(t, attrs["budget_duration"]) != "30d" {
+		t.Fatalf("unexpected tag state: %v", attrs)
+	}
+	read, err := protocolServer.ReadResource(ctx, &tfprotov6.ReadResourceRequest{TypeName: typeName, CurrentState: applied.NewState, Private: applied.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(read.Diagnostics) {
+		t.Fatalf("refresh: err=%v diagnostics=%v", err, read.Diagnostics)
+	}
+	proposed := organizationProjectProtocolReplace(t, schema, read.NewState, values)
+	steady, err := protocolServer.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{TypeName: typeName, Config: config, PriorState: read.NewState, ProposedNewState: proposed, PriorPrivate: read.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(steady.Diagnostics) || organizationProjectProtocolPlannedAction(t, schema, read.NewState, steady) != organizationProjectProtocolActionNoOp {
+		t.Fatalf("steady plan: err=%v diagnostics=%v", err, steady.Diagnostics)
+	}
+}
+
+func TestTagCreateAfterDeletionWithSpendHistoryProtocol(t *testing.T) {
+	ctx := context.Background()
+	const name = `demo's\path`
+	const lookup = `{"names":["demo's\\path"]}`
+	const tag = `{"name":"demo's\\path"}`
+	const stored = `{"demo's\\path":{"name":"demo's\\path","models":[]}}`
+	server, schema := tagCreateProtocolServer(t, ctx, []tagCreateProtocolStep{
+		{"GET /tag/list", "", 200, `[{"name":"other"}]`},
+		{"POST /tag/new", tag, 200, `{}`},
+		{"POST /tag/info", lookup, 200, stored},
+		{"POST /tag/delete", tag, 200, `{}`},
+		{"GET /tag/list", "", 200, `[{"name":"demo's\\path","models":null}]`},
+		{"POST /tag/info", lookup, 404, `{"detail":"Tags not found: [\"demo's\\\\path\"]"}`},
+		{"POST /tag/new", tag, 200, `{}`},
+		{"POST /tag/info", lookup, 200, stored},
+	})
+	values := map[string]interface{}{"name": name}
+	_, created := applyTagCreateProtocol(t, ctx, server, schema, values)
+	if accessGroupProtocolDiagnosticsHaveError(created.Diagnostics) {
+		t.Fatalf("initial create: %v", created.Diagnostics)
+	}
+	nullState := accessGroupProtocolDynamicValue(t, schema, tftypes.NewValue(schema.ValueType(), nil))
+	deleted, err := server.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{TypeName: "litellm_tag", Config: nullState, PriorState: created.NewState, PlannedState: nullState, PlannedPrivate: created.Private})
+	if err != nil || accessGroupProtocolDiagnosticsHaveError(deleted.Diagnostics) {
+		t.Fatalf("delete: err=%v diagnostics=%v", err, deleted.Diagnostics)
+	}
+	_, recreated := applyTagCreateProtocol(t, ctx, server, schema, values)
+	if accessGroupProtocolDiagnosticsHaveError(recreated.Diagnostics) || protocolString(t, protocolAttributeMap(t, schema, recreated.NewState)["id"]) != name {
+		t.Fatalf("recreate: %v", recreated.Diagnostics)
+	}
+}
+
+func TestTagCreateRejectsStoredOrUnconfirmedNameProtocol(t *testing.T) {
+	ctx := context.Background()
+	const duplicate = "Tag Already Exists"
+	const uncertain = "Tag Existence Not Confirmed"
+	const missing = `{"detail":"404: Tags not found: ['demo']"}`
+	for _, tc := range []struct {
+		name           string
+		status         int
+		response, want string
+	}{
+		{"stored without budget", 200, `{"demo":{"name":"demo","models":[]}}`, duplicate},
+		{"stored with budget", 200, `{"demo":{"name":"demo","litellm_budget_table":{"budget_id":"existing"}}}`, duplicate},
+		{"missing identity", 200, `{"demo":{}}`, uncertain},
+		{"wrong identity", 200, `{"demo":{"name":"other"}}`, uncertain},
+		{"ambiguous envelope", 200, `{"demo":{"name":"demo"},"other":{"name":"other"}}`, uncertain},
+		{"malformed budget", 200, `{"demo":{"name":"demo","litellm_budget_table":{}}}`, uncertain},
+		{"empty success", 200, `{}`, uncertain},
+		{"denied", 403, missing, uncertain},
+		{"generic failure", 500, `{"detail":"database unavailable"}`, uncertain},
+		{"unwrapped failure", 500, `{"detail":"Tags not found: ['demo']"}`, uncertain},
+		{"wrong name", 500, `{"detail":"404: Tags not found: ['other']"}`, uncertain},
+		{"different name direct 404", 404, `{"detail":"Tags not found: ['other']"}`, uncertain},
+		{"multiple names", 500, `{"detail":"404: Tags not found: ['demo', 'other']"}`, uncertain},
+		{"extra detail", 500, `{"detail":"404: Tags not found: ['demo'] (failure)"}`, uncertain},
+		{"conflicting fields", 500, `{"detail":"404: Tags not found: ['demo']","error":"denied"}`, uncertain},
+		{"duplicate detail", 500, `{"detail":"denied","detail":"404: Tags not found: ['demo']"}`, uncertain},
+		{"truncated", 500, missing + strings.Repeat(" ", int(maxErrorResponseBody)), uncertain},
+		{"transport failure", 0, "", uncertain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, schema := tagCreateProtocolServer(t, ctx, []tagCreateProtocolStep{
+				{"GET /tag/list", "", 200, `[{"name":"demo","description":"historical","models":null}]`},
+				{"POST /tag/info", `{"names":["demo"]}`, tc.status, tc.response},
+			})
+			_, applied := applyTagCreateProtocol(t, ctx, server, schema, map[string]interface{}{"name": "demo"})
+			if !accessGroupProtocolDiagnosticsHaveError(applied.Diagnostics) || applied.Diagnostics[0].Summary != tc.want {
+				t.Fatalf("diagnostics=%v, want %s", applied.Diagnostics, tc.want)
+			}
+			if state, err := applied.NewState.Unmarshal(schema.ValueType()); err != nil || !state.IsNull() {
+				t.Fatalf("preflight retained state: %v err=%v", state, err)
+			}
+		})
+	}
+}
+
+func TestTagCreateRejectsInvalidListBeforeLookupProtocol(t *testing.T) {
+	ctx := context.Background()
+	for _, step := range []tagCreateProtocolStep{
+		{"GET /tag/list", "", 500, `{"detail":"404: Tags not found: ['demo']"}`},
+		{"GET /tag/list", "", 200, `[{"name":"demo"},{}]`},
+		{"GET /tag/list", "", 200, `[{"name":"demo"},{"name":"demo"}]`},
+	} {
+		server, schema := tagCreateProtocolServer(t, ctx, []tagCreateProtocolStep{step})
+		_, applied := applyTagCreateProtocol(t, ctx, server, schema, map[string]interface{}{"name": "demo"})
+		if !accessGroupProtocolDiagnosticsHaveError(applied.Diagnostics) || applied.Diagnostics[0].Summary != "Tag Existence Not Confirmed" {
+			t.Fatalf("list %s: diagnostics=%v", step.response, applied.Diagnostics)
+		}
+	}
+}
+
+func TestTagCreateSpendOnlyConcurrentDuplicateProtocol(t *testing.T) {
+	ctx := context.Background()
+	server, schema := tagCreateProtocolServer(t, ctx, []tagCreateProtocolStep{
+		{"GET /tag/list", "", 200, `[{"name":"demo"}]`},
+		{"POST /tag/info", `{"names":["demo"]}`, 500, `{"detail":"404: Tags not found: ['demo']"}`},
+		{"POST /tag/new", `{"name":"demo"}`, 500, `{"detail":"400: Tag demo already exists"}`},
+		{"POST /tag/info", `{"names":["demo"]}`, 200, `{"demo":{"name":"demo","models":[]}}`},
+	})
+	_, applied := applyTagCreateProtocol(t, ctx, server, schema, map[string]interface{}{"name": "demo"})
+	if !accessGroupProtocolDiagnosticsHaveError(applied.Diagnostics) || applied.Diagnostics[0].Summary != "Tag Create Ownership Uncertain" || !protocolPrivateHasKey(t, applied.Private, tagUncertainCreatePrivateKey) {
+		t.Fatalf("concurrent create: diagnostics=%v private=%s", applied.Diagnostics, applied.Private)
 	}
 }
 
